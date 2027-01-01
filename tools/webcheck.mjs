@@ -84,8 +84,9 @@ let threw = null;
 try { r.render(frame); } catch (e) { threw = e; }
 check('Canvas 渲染无异常', threw === null);
 if (threw) console.error(threw);
-check('确实绘制了瓦片/精灵/文字', ctx.calls.fillRect > 100 && ctx.calls.fill > 100 && ctx.calls.fillText > 0);
-check('小地图已提交', ctx.calls.putImageData === 1);
+check('确实绘制了瓦片与精灵', ctx.calls.fillRect > 100 && ctx.calls.fill > 100);
+check('世界画布不再绘制 HUD 文字', ctx.calls.fillText === 0);
+check('小地图位图已从世界画布剥离', ctx.calls.putImageData === 0);
 console.log(`      [绘制调用: fillRect=${ctx.calls.fillRect} fill=${ctx.calls.fill} fillText=${ctx.calls.fillText}]`);
 
 // 帮助面板与夜间遮罩路径

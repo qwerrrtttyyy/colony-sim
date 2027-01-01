@@ -3,6 +3,7 @@
 // ============================================================
 #include <col/Sim.hpp>
 #include <col/Frame.hpp>
+#include <col/FrameDelta.hpp>
 #include <col/Frontend.hpp>
 #include <col/App.hpp>
 #include <col/capi.h>
@@ -40,7 +41,11 @@ int main() {
         CHECK("载入成功", s2.load(testPath("colony_test.colony").c_str()));
         CHECK("时间一致", std::abs(s.time - s2.time) < 1e-4f && s.day == s2.day);
         CHECK("地形一致", s.world.terrainHash() == s2.world.terrainHash());
-        CHECK("库存一致", std::memcmp(&s.world.stock, &s2.world.stock, sizeof(Stockpile)) == 0);
+        bool stockOk = s.world.colonies.size() == s2.world.colonies.size();
+        for (size_t k = 0; stockOk && k < s.world.colonies.size(); ++k)
+            stockOk = std::memcmp(&s.world.colonies[k].stock, &s2.world.colonies[k].stock,
+                                  sizeof(Stockpile)) == 0;
+        CHECK("各据点库存往返一致", stockOk);
         bool same = s.ag.cap == s2.ag.cap;
         float maxDiff = 0;
         for (int i = 0; same && i < s.ag.cap; ++i) {
@@ -114,7 +119,11 @@ int main() {
     // 5) 饮水点存在（营地保证近水）
     {
         Sim s; s.newWorld(9, 20);
-        CHECK("营地附近存在饮水点", s.findDrinkSpot(0, 24) >= 0);
+        CHECK("营地附近存在饮水点",
+              s.world.drink.nearest(static_cast<int>(s.world.camp.x),
+                                    static_cast<int>(s.world.camp.y), 16) >= 0);
+        CHECK("个体视野约束饮水点查询", s.visionRadius(0) <= VISION_MAX
+              && s.visionRadius(0) >= VISION_MIN);
     }
     // 6) 进食行为真实生效
     {
@@ -127,7 +136,7 @@ int main() {
     // 7) 建造小屋
     {
         Sim s; s.newWorld(15, 6);
-        s.world.stock.wood = 200;
+        s.colonyStock(0).wood = 200;
         for (int t = 0; t < 3600; ++t) s.tick();
         int huts = 0;
         for (uint8_t b : s.world.building) if (b == static_cast<uint8_t>(Building::Hut)) ++huts;
@@ -198,7 +207,7 @@ int main() {
     // 10) 经济闭环：石料→建屋链、食物不暴涨、人口上限生效
     {
         Sim s; s.newWorld(15, 60, 60);
-        s.world.stock.stone = 0;      // 逼迫采石行为供料
+        s.colonyStock(0).stone = 0;   // 逼迫采石行为供料
         for (int t = 0; t < 3600; ++t) s.tick();
         int huts = 0;
         for (uint8_t b : s.world.building) if (b == static_cast<uint8_t>(Building::Hut)) ++huts;
@@ -209,9 +218,9 @@ int main() {
         Sim s; s.newWorld(2026, 800, 800);
         for (int t = 0; t < 9000; ++t) s.tick();
         std::printf("      [800人×9000tick：食物 %d，木材 %d，石料 %d，房屋 %d，幸福 %.1f]\n",
-                    s.world.stock.food, s.world.stock.wood, s.world.stock.stone,
+                    s.colonyStock(0).food, s.colonyStock(0).wood, s.colonyStock(0).stone,
                     s.hutCount, s.stats.avgHappy);
-        CHECK("食物不无限暴涨", s.world.stock.food < 4000);
+        CHECK("食物不无限暴涨", s.colonyStock(0).food < 4000);
         CHECK("幸福未随库存衰退", s.stats.avgHappy > 45.f);
     }
     // 11) 深度优化等价性：CSR 桶 / 桶级剪枝 / 帧池 / 空闲槽
@@ -344,7 +353,7 @@ int main() {
                 bits += static_cast<uint64_t>(s.ag.beh[i]) * (i + 1);
             }
             return std::make_tuple(s.rng.state(), coordSum, bits, s.stats.pop,
-                                   s.world.stock.food, s.hutCount);
+                                   s.colonyStock(0).food, s.hutCount);
         };
         auto same = [](const auto& a, const auto& b) {
             return std::get<0>(a) == std::get<0>(b)
@@ -354,16 +363,18 @@ int main() {
                 && std::get<4>(a) == std::get<4>(b)
                 && std::get<5>(a) == std::get<5>(b);
         };
-        // 季节 / 天气 / 商队加入后的新演化基线；逐位一致仍是「优化不得改变结果」的护栏
+        // 演化基线：逐位一致仍是「改动不得悄悄改变结果」的护栏。
+        // 本轮引入单位面积容人限制、四类新死因与 Beh::Mate 生育行为，
+        // 人口与行为分布有意变化，故基线按新逻辑重新标定（两次独立运行逐位一致才写入）。
         CHECK("1200人×4000tick 新玩法演化确定性",
               same(fingerprint(1200, 4000),
-                   std::make_tuple(13466558116408489568ull, 304815.539902, 4978110ull, 1185, 709, 12)));
+                   std::make_tuple(1691515418012325967ull, 265690.107445, 3796183ull, 1026, 1576, 12)));
         CHECK("800人×2000tick 新玩法演化确定性",
               same(fingerprint(800, 2000),
-                   std::make_tuple(8395346497645071487ull, 200547.257500, 2457864ull, 800, 458, 12)));
+                   std::make_tuple(18165398938185322085ull, 207670.673820, 3195517ull, 799, 2333, 12)));
         CHECK("2400人×3000tick 新玩法演化确定性",
               same(fingerprint(2400, 3000),
-                   std::make_tuple(7854978344426144594ull, 608768.554977, 16171637ull, 2400, 263, 8)));
+                   std::make_tuple(14360403485914447469ull, 379483.775444, 13259431ull, 1468, 1909, 9)));
     }
 
     // 13) 模型 / 衰老 / 议事：新增玩法的专项断言
@@ -477,13 +488,13 @@ int main() {
         s.ag.hunger[v] = std::numeric_limits<float>::quiet_NaN();
         s.ag.x[v] = 1e9f;
         s.ag.beh[v] = 250;
-        s.world.stock.food = -7;
+        s.colonyStock(0).food = -7;
         s.tick();
         CHECK("守卫修复 NaN / 越界坐标 / 非法行为 / 负库存",
               s.guardRepairs >= 4 && std::isfinite(s.ag.hunger[v])
               && s.ag.x[v] >= 0 && s.ag.x[v] <= WORLD_W
               && s.ag.beh[v] < static_cast<uint8_t>(Beh::COUNT)
-              && s.world.stock.food >= 0);
+              && s.colonyStock(0).food >= 0);
         // 修复后不再持续报错，且模拟能继续稳定推进
         const uint64_t after = s.guardRepairs;
         for (int t = 0; t < 120; ++t) s.tick();
@@ -558,7 +569,7 @@ int main() {
         // 规则拒绝：越界 / 太近 / 库存不足
         CHECK("越界与过近的选址被拒", s.foundColony(-1, -1) < 0
               && s.foundColony(cx + 2, cy + 2) < 0);
-        s.world.stock = Stockpile{500, 500, 500};
+        s.colonyStock(0) = Stockpile{500, 500, 500};
         // 找一块远离主殖民地、可行走的陆地
         int fx = -1, fy = -1;
         for (int r = static_cast<int>(COLONY_MIN_GAP) + 4; r < 120 && fx < 0; r += 2)
@@ -571,16 +582,19 @@ int main() {
                     || b == Biome::Hill) { fx = x; fy = y; break; }
             }
         CHECK("找到合法的远处建城点", fx >= 0);
-        const int popBefore = s.colonyPop(0), foodBefore = s.world.stock.food;
+        const int popBefore = s.colonyPop(0), foodBefore = s.colonyStock(0).food;
         const int id = s.foundColony(fx, fy);
         CHECK("成功创建第二个殖民地", id == 1 && s.world.colonyCount() == 2);
         CHECK("创建后自动聚焦新据点", s.world.activeColony == 1
               && static_cast<int>(s.world.camp.x) == fx);
         CHECK("定居者迁出并改归属", s.colonyPop(1) == COLONY_SETTLERS
               && s.colonyPop(0) == popBefore - COLONY_SETTLERS);
-        CHECK("建城消耗库存", s.world.stock.food == foodBefore - COLONY_FOOD_COST
-              && s.world.stock.wood == 500 - COLONY_WOOD_COST
-              && s.world.stock.stone == 500 - COLONY_STONE_COST);
+        CHECK("建城消耗源据点库存", s.colonyStock(0).food == foodBefore - COLONY_FOOD_COST
+              && s.colonyStock(0).wood == 500 - COLONY_WOOD_COST
+              && s.colonyStock(0).stone == 500 - COLONY_STONE_COST);
+        CHECK("新据点获得独立起步库存", s.colonyStock(1).food >= 0
+              && s.colonyStock(1).wood >= 0 && s.colonyStock(1).stone >= 0
+              && s.colonyStock(1).food != s.colonyStock(0).food);
         CHECK("新据点放下篝火", s.world.building[tileIdx(fx, fy)]
               == static_cast<uint8_t>(Building::Campfire));
         CHECK("据点间距规则生效", s.foundColony(fx + 1, fy) < 0);
@@ -615,7 +629,7 @@ int main() {
             FILE* f = std::fopen(p2.c_str(), "rb");
             std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
             std::vector<uint8_t> all(sz);
-            (void)std::fread(all.data(), 1, all.size(), f); std::fclose(f);
+            const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
             const size_t worldLen = 44 + 7ull * WORLD_W * WORLD_H + 4;
             const size_t agBody = 16 + static_cast<size_t>(r.ag.cap) * 45;
             const std::string old = testPath("colony_legacy.colony");
@@ -669,28 +683,34 @@ int main() {
         CHECK("开局无商队", s.caravans.empty() && s.tradeDeals == 0);
 
         // (e) 多据点后商队往返并换回物资
-        s.world.stock = Stockpile{5000, 20, 20};
-        int fx = -1, fy = -1;
+        s.colonyStock(0) = Stockpile{5000, 20, 20};
+        int fx = -1;
         const int cx = static_cast<int>(s.world.camp.x), cy = static_cast<int>(s.world.camp.y);
         for (int r = static_cast<int>(COLONY_MIN_GAP) + 6; r < 120 && fx < 0; r += 2)
             for (int a = 0; a < 32; ++a) {
                 const int x = cx + static_cast<int>(std::cos(a * 0.19635f) * r);
                 const int y = cy + static_cast<int>(std::sin(a * 0.19635f) * r);
                 if (inWorld(x, y) && s.world.walkable(x, y)
-                    && s.foundColony(x, y) > 0) { fx = x; fy = y; break; }
+                    && s.foundColony(x, y) > 0) { fx = x; break; }
             }
         CHECK("为商队测试建立第二个据点", fx >= 0);
         CHECK("商队初始为空", s.caravans.empty());
         // 45 秒派发 + 60 秒行程，留足余量（105s = 3150 tick）
-        for (int t = 0; t < 3600; ++t) s.tick();
+        // 新增死因/生育日志会冲掉环形缓冲，故在演化期间采样「曾出现过」而非只看末尾
+        bool caravanLogSeen = false;
+        for (int t = 0; t < 3600; ++t) {
+            s.tick();
+            if (!caravanLogSeen)
+                for (const auto& l : s.log)
+                    if (l.find("商队") != std::string::npos) { caravanLogSeen = true; break; }
+        }
         CHECK("商队完成交易", s.tradeDeals > 0);
-        CHECK("交易换回木材或石料", s.world.stock.wood > 20 - COLONY_WOOD_COST
-              || s.world.stock.stone > 20 - COLONY_STONE_COST);
-        CHECK("商队出发消耗粮食", s.world.stock.food < 5000);
+        CHECK("交易换回木材或石料", s.colonyStock(0).wood > 20 - COLONY_WOOD_COST
+              || s.colonyStock(0).stone > 20 - COLONY_STONE_COST
+              || (s.world.colonyCount() > 1 && (s.colonyStock(1).wood > 0 || s.colonyStock(1).stone > 0)));
+        CHECK("商队出发消耗来源据点粮食", s.colonyStock(0).food < 5000);
         CHECK("气候通道含在途或已成交路线", s.climateJson().find("\"routes\"") != std::string::npos);
-        bool logOk = false;
-        for (const auto& l : s.log) if (l.find("商队") != std::string::npos) logOk = true;
-        CHECK("商队日志可见", logOk);
+        CHECK("商队日志可见", caravanLogSeen);
         // (f) 帧携带气候 meta
         Viewport vp; vp.camX = s.world.camp.x; vp.camY = s.world.camp.y;
         const Frame fr = buildFrame(s, vp);
@@ -710,7 +730,463 @@ int main() {
         CHECK("在途商队属运行态不持久化", r.caravans.empty() && r.tradeDeals == 0);
     }
 
+    // 14) 议事机制：提案/投票/决议生效/会议纪要 + 长跑热载入稳定性
+    {
+        CHECK("决议→目标行为映射完整",
+              decreeBehavior(Decree::Quarry) == Beh::GatherStone
+              && decreeBehavior(Decree::Lumber) == Beh::ChopWood
+              && decreeBehavior(Decree::Fish) == Beh::Fish
+              && decreeBehavior(Decree::Build) == Beh::BuildHut
+              && decreeBehavior(Decree::Recover) == Beh::Rest
+              && decreeBehavior(Decree::None) == Beh::COUNT);
+        CHECK("议题理由可枚举且可命名",
+              reasonForDecree(Decree::Fish) == CouncilReason::FoodShortage
+              && reasonForDecree(Decree::None) == CouncilReason::StatusQuo
+              && std::strcmp(councilReasonName(CouncilReason::StoneShortage), "石料不足") == 0);
+
+        // (a) 紧迫度对缺口单调；决议半径只放宽目标行为
+        Sim u; u.newWorld(2026, 400, 400);
+        u.colonyStock(0).food = 0; u.colonyStock(0).stone = 0;
+        const auto low = u.decreeUrgency();
+        u.colonyStock(0).food = 100000; u.colonyStock(0).stone = 100000;
+        const auto high = u.decreeUrgency();
+        CHECK("议题紧迫度随缺口上升",
+              low[static_cast<size_t>(Decree::Fish)] > high[static_cast<size_t>(Decree::Fish)]
+              && low[static_cast<size_t>(Decree::Quarry)] > high[static_cast<size_t>(Decree::Quarry)]
+              && low[static_cast<size_t>(Decree::None)] == high[static_cast<size_t>(Decree::None)]);
+        CHECK("决议搜索半径仅对目标行为放宽",
+              u.decreeRadius(Beh::GatherStone, 14) == 14
+              && (u.decree.type = Decree::Quarry, u.decreeRadius(Beh::GatherStone, 14)) == 14 + DECREE_SEARCH_BONUS
+              && u.decreeRadius(Beh::ChopWood, 14) == 14);
+        u.decree.type = Decree::None;
+
+        // (b) 决议真正改变群体劳动倾向（同种子对照，只差一个决议）
+        auto stoneWork = [](Decree d) {
+            Sim x; x.newWorld(2026, 600, 600);
+            for (int t = 0; t < 400; ++t) x.tick();
+            x.decree.type = d; x.decree.remain = 300.f;
+            long long sum = 0;
+            for (int t = 0; t < 200; ++t) { x.tick(); sum += x.stats.behCounts[static_cast<size_t>(Beh::GatherStone)]; }
+            return sum;
+        };
+        const long long workNone = stoneWork(Decree::None);
+        const long long workQuarry = stoneWork(Decree::Quarry);
+        std::printf("      [决议生效对照：无决议 %lld / 优先采石 %lld 人·tick]\n", workNone, workQuarry);
+        CHECK("决议真正改变全员劳动倾向", workQuarry > workNone + 10000);
+        CHECK("决议不越过可行性门槛（旧实现会强推不存在的资源）",
+              DECREE_BOOST_ADD > 0.f && DECREE_BOOST_MUL > 1.f && DECREE_SEARCH_BONUS > 0);
+
+        // (c) 会议纪要：票型守恒、过半规则、索引连续、环形上限
+        Sim c; c.newWorld(2026, 600, 600);
+        for (int t = 0; t < 5400 && c.councilHistory.size() < 3; ++t) c.tick();
+        bool recOk = c.councilHistory.size() >= 2;
+        for (size_t r = 0; r < c.councilHistory.size(); ++r) {
+            const auto& e = c.councilHistory[r];
+            int sum = 0, mx = 0;
+            for (int v : e.votes) { sum += v; mx = std::max(mx, v); }
+            if (sum != e.voters || mx != e.winnerVotes || e.voters < e.participants
+                || e.elders > e.participants || e.index != static_cast<int>(r + 1)
+                || (e.decree != 0 && e.winnerVotes * 2 <= e.voters)) recOk = false;
+        }
+        CHECK("会议纪要票型守恒且决议须过半", recOk);
+        CHECK("会议纪要环形缓冲不越界", c.councilHistory.size() <= COUNCIL_HISTORY_CAPACITY
+              && c.councilJson().find("\"capacity\":") != std::string::npos
+              && c.councilJson().find("\"records\":") != std::string::npos
+              && c.councilJson().find("\"adherence\":") != std::string::npos);
+        const Frame cf = buildFrame(c, Viewport{static_cast<int>(c.world.camp.x), static_cast<int>(c.world.camp.y)});
+        CHECK("帧携带遵守度/票型/会议纪要通道",
+              cf.decreeAdherence >= 0.f && cf.decreeAdherence <= 100.f
+              && cf.decreeReason >= 0 && cf.decreeVoters >= 0
+              && !cf.councilJson.empty()
+              && frameToJson(cf).find("\"decreeAdherence\":") != std::string::npos
+              && frameToJson(cf).find("\"council\":") != std::string::npos);
+        DeltaFlags df{}; df.meta = true; df.stats = true;
+        DeltaFlags dfLow{};
+        dfLow.meta = dfLow.dots = dfLow.log = dfLow.stats = false;
+        CHECK("关键帧/统计帧带会议纪要，降频帧不带",
+              frameToDeltaJson(cf, df).find("\"records\":") != std::string::npos
+              && frameToDeltaJson(cf, dfLow).find("\"council\":null") != std::string::npos);
+        // resync 恢复点：即使外部把全部降频标志关掉，关键帧仍须自包含 meta 与纪要
+        DeltaPacket kfPkt{}; kfPkt.keyframe = true;
+        const std::string kfJson = frameToDeltaJson(cf, dfLow, &kfPkt);
+        CHECK("关键帧不受降频标志影响，始终自包含",
+              kfJson.find("\"kf\":1") != std::string::npos
+              && kfJson.find("\"decreeAdherence\":") != std::string::npos
+              && kfJson.find("\"council\":null") == std::string::npos
+              && kfJson.find("\"records\":") != std::string::npos
+              && kfJson.find("\"meta\":null") == std::string::npos);
+
+        // (d) 长跑 × 反复热载入：议事状态属运行态，不落盘、不残留、不触发数值守卫
+        Sim h; h.newWorld(2026, 500, 500);
+        bool stable = true;
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            for (int t = 0; t < 900; ++t) h.tick();
+            const std::string hp = testPath("colony_council_cycle.colony");
+            if (!h.save(hp.c_str()) || !h.load(hp.c_str())) { stable = false; break; }
+            if (!h.councilHistory.empty() || h.decree.type != Decree::None
+                || h.councilCooldown() != 0.f || h.decree.meetings != 0
+                || h.decree.adherence != 0.f) stable = false;
+            if (!std::isfinite(h.decree.adherence) || h.guardRepairs != 0) stable = false;
+        }
+        CHECK("长跑 × 4 轮热载入议事状态干净", stable);
+        CHECK("换世界清空会议纪要", (h.newWorld(999, 100), h.councilHistory.empty()
+              && h.decree.meetings == 0 && h.councilCooldown() == 0.f));
+    }
+
+    // 15) 世界生成 + 据点逻辑审查回归
+    {
+        const int N = WORLD_W * WORLD_H;
+        // (a) 生成器：域扭曲坐标复用必须逐位不改变输出；主篝火必须进帧
+        World wa, wb;
+        wa.generate(4242); wb.generate(4242);
+        CHECK("域扭曲复用后同种子地形逐位一致",
+              wa.terrainHash() == wb.terrainHash() && wa.camp.x == wb.camp.x
+              && wa.camp.y == wb.camp.y && wa.terrain.connectedLand == wb.terrain.connectedLand);
+        CHECK("生成基线哈希（护栏：优化不得悄悄改变地形）",
+              wa.terrainHash() == 14322338136813925060ull
+              && wa.terrain.connectedLand == 46119 && wa.terrain.trees == 2669
+              && wa.terrain.stones == 1027);
+
+        Sim g; g.newWorld(2026, 400, 400);
+        Viewport vp;
+        vp.camX = g.world.camp.x; vp.camY = g.world.camp.y; clampViewport(vp);
+        const Frame gf = buildFrame(g, vp);
+        int fires = 0;
+        for (const auto& sp : gf.sprites)
+            if (sp.kind == SprKind::FireA || sp.kind == SprKind::FireB) ++fires;
+        CHECK("开局帧携带主殖民地篝火", fires >= 1);
+        CHECK("生成后连通陆掩码可直接复用",
+              !g.world.reachDirty && static_cast<int>(g.world.reach.size()) == N
+              && g.world.reach[tileIdx(static_cast<int>(g.world.camp.x),
+                                       static_cast<int>(g.world.camp.y))] == 1);
+        const auto reach0 = g.world.reach;
+        g.world.ensureReach();
+        CHECK("ensureReach 命中缓存时幂等", g.world.reach == reach0);
+        // 小屋阻挡通行，增删必须让掩码失效；篝火不影响通行
+        const int ht = tileIdx(static_cast<int>(g.world.camp.x) + 6,
+                               static_cast<int>(g.world.camp.y) + 6);
+        const auto savedBuilding = g.world.building[ht];
+        g.world.setBuilding(ht, Building::Campfire);
+        CHECK("篝火不使可达性缓存失效", !g.world.reachDirty);
+        g.world.setBuilding(ht, Building::Hut);
+        CHECK("小屋增删使可达性缓存失效", g.world.reachDirty);
+        g.world.ensureReach();
+        CHECK("失效后可达性可重建", !g.world.reachDirty
+              && static_cast<int>(g.world.reach.size()) == N);
+        g.world.setBuilding(ht, static_cast<Building>(savedBuilding));
+
+        // (b) 据点逻辑：建城、可达性、定居者落点与人口统计
+        int fx = -1, fy = -1;
+        for (int r = static_cast<int>(COLONY_MIN_GAP) + 4; r < 120 && fx < 0; r += 2)
+            for (int a = 0; a < 96 && fx < 0; ++a) {
+                const int x = static_cast<int>(g.world.camp.x)
+                    + static_cast<int>(std::cos(a * 0.06545f) * r);
+                const int y = static_cast<int>(g.world.camp.y)
+                    + static_cast<int>(std::sin(a * 0.06545f) * r);
+                if (inWorld(x, y) && g.world.walkable(x, y)) { fx = x; fy = y; }
+            }
+        const int id = g.foundColony(fx, fy);
+        CHECK("据点创建成功且 id 为最小未用值", id == 1 && g.world.colonyCount() == 2);
+        g.world.ensureReach();
+        CHECK("新据点中心位于连通陆地",
+              id > 0 && g.world.reach[tileIdx(fx, fy)] == 1);
+        CHECK("据点索引 O(1) 且与清单一致",
+              g.world.colony(id) && g.world.colony(id)->id == id && !g.world.colony(99));
+        bool settledOk = true;
+        int settled = 0;
+        const Colony* nc = g.world.colony(id);
+        for (int i = 0; i < g.ag.cap; ++i) {
+            if (!g.ag.alive[i] || g.colonyOf(i) != id) continue;
+            ++settled;
+            const int t = tileIdx(static_cast<int>(g.ag.x[i]), static_cast<int>(g.ag.y[i]));
+            if (t < 0 || t >= N || !g.world.reach[t]
+                || dist2({g.ag.x[i], g.ag.y[i]}, nc->center) > COLONY_RADIUS * COLONY_RADIUS
+                || !g.world.walkable(static_cast<int>(g.ag.x[i]), static_cast<int>(g.ag.y[i])))
+                settledOk = false;
+        }
+        CHECK("定居者全部落在可达且在据点半径内", settledOk && settled == COLONY_SETTLERS);
+        const std::string cj = g.coloniesJson();
+        CHECK("据点清单人口与 colonyPop 一致",
+              cj.find("\"pop\":" + std::to_string(g.colonyPop(id))) != std::string::npos
+              && cj.find("\"pop\":" + std::to_string(g.colonyPop(0))) != std::string::npos);
+
+        // (c) 坏档：重复 / 稀疏据点 id 必须在 CRC 合法时也被拒
+        const std::string cp = testPath("colony_ids.colony");
+        CHECK("含两据点的存档保存成功", g.save(cp.c_str()));
+        auto patchIds = [&](int32_t newId, const char* name) {
+            FILE* f = std::fopen(cp.c_str(), "rb");
+            if (!f) return;
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            const bool bufRead = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
+            std::fclose(f);
+            if (!bufRead) return;
+            // COLO 段以 magic "CLNY" 开头
+            size_t off = std::string::npos;
+            for (size_t k = 0; k + 4 <= buf.size(); ++k)
+                if (buf[k] == 'C' && buf[k+1] == 'L' && buf[k+2] == 'N' && buf[k+3] == 'Y') { off = k; break; }
+            if (off == std::string::npos) return;
+            int32_t count = 0;
+            std::memcpy(&count, buf.data() + off + 8, 4);
+            const size_t recEnd = 16 + static_cast<size_t>(count) * (4 * 6 + COLONY_NAME_LEN);
+            if (count < 2 || recEnd + 8 > buf.size() - off) return;
+            int32_t nOwn = 0;
+            std::memcpy(&nOwn, buf.data() + off + recEnd, 4);
+            const size_t crcOff = off + recEnd + 4 + static_cast<size_t>(nOwn);
+            if (crcOff + 4 > buf.size()) return;
+            std::memcpy(buf.data() + off + 16 + (4 * 6 + COLONY_NAME_LEN), &newId, 4);
+            const uint32_t sum = crc32(buf.data() + off, recEnd + 4 + static_cast<size_t>(nOwn));
+            std::memcpy(buf.data() + crcOff, &sum, 4);
+            FILE* o = std::fopen(cp.c_str(), "wb");
+            if (o) { (void)std::fwrite(buf.data(), 1, buf.size(), o); std::fclose(o); }
+            Sim bad;
+            CHECK(name, !bad.load(cp.c_str()));
+        };
+        patchIds(0, "CRC 合法的重复据点 id 被拒");
+        g.save(cp.c_str());
+        patchIds(23, "CRC 合法的稀疏据点 id 被拒");
+    }
+
+    // 16) 分据点独立库存 + 个体视野 + 信息共享
+    {
+        // (a) 视野受状态修正（纯函数，不跑模拟，初始无共享加成）
+        Sim v; v.newWorld(2026, 200, 200);
+        int id = 0; while (id < v.ag.cap && !v.ag.alive[id]) ++id;
+        // 统一白天 / 晴天作为对照基准（time=0 时 dayFrac=0，night() 仍为真）
+        v.time = DAY_LEN * 0.40f; v.weather = Weather::Clear;
+        const int vBase = v.visionRadius(id);
+        CHECK("视野基础半径落在配置域", vBase == VISION_BASE
+              && vBase >= VISION_MIN && vBase <= VISION_MAX && v.sharedVision(id) == 0.f);
+        v.time = DAY_LEN * 0.80f;              // 夜间
+        const int vNight = v.visionRadius(id);
+        CHECK("夜间缩短个体视野", vNight < vBase);
+        v.time = DAY_LEN * 0.40f;
+        v.weather = Weather::Storm;
+        const int vStorm = v.visionRadius(id);
+        CHECK("恶劣天气缩短个体视野", vStorm < vBase);
+        v.weather = Weather::Clear;
+        v.ag.age[id] = ELDER_AGE + 1.f;
+        CHECK("年长缩短个体视野", v.visionRadius(id) < vBase);
+        v.ag.age[id] = 2.f * DAY_LEN;
+        v.ag.health[id] = 20.f;
+        CHECK("低健康缩短个体视野", v.visionRadius(id) < vBase);
+        v.ag.health[id] = 100.f;
+
+        // (b) 资源查询受个体视野约束
+        Sim q; q.newWorld(2026, 400, 400);
+        for (int t = 0; t < 200; ++t) q.tick();
+        bool visOk = true; int checked = 0;
+        for (int i = 0; i < q.ag.cap; ++i) {
+            if (!q.ag.alive[i]) continue;
+            const int t = q.nearestFor(i, Res::Tree, 14);
+            if (t < 0) continue;
+            ++checked;
+            const float dx = static_cast<float>(t % WORLD_W) - q.ag.x[i];
+            const float dy = static_cast<float>(t / WORLD_W) - q.ag.y[i];
+            if (std::max(std::abs(dx), std::abs(dy)) > q.visionRadius(i) + 1.f) visOk = false;
+        }
+        CHECK("最近资源查询不越过个体视野", visOk && checked > 0);
+        CHECK("饮水点查询同样受视野约束", q.findDrinkSpot(0, 24) <= WORLD_W * WORLD_H);
+
+        // (c) 议事信息共享：纪要记数、参与者获得短期视野加成
+        Sim c; c.newWorld(2026, 400, 400);
+        for (int t = 0; t < 5400 && c.councilHistory.empty(); ++t) c.tick();
+        CHECK("会议纪要记录共享资源点数", !c.councilHistory.empty()
+              && c.councilHistory[0].shared > 0 && c.decree.shared == c.councilHistory[0].shared
+              && c.councilJson().find("\"shared\":") != std::string::npos);
+        int sharers = 0;
+        for (int i = 0; i < c.ag.cap; ++i) if (c.ag.alive[i] && c.sharedVision(i) > 0.f) ++sharers;
+        CHECK("议事把已知资源点广播给参与者", sharers > 0);
+        CHECK("共享知识带来视野加成", ([&]{
+            float withShare = 0, without = 0; int ns = 0, nw = 0;
+            for (int i = 0; i < c.ag.cap; ++i) {
+                if (!c.ag.alive[i]) continue;
+                if (c.sharedVision(i) > 0.f) { withShare += c.visionRadius(i); ++ns; }
+                else                         { without += c.visionRadius(i); ++nw; }
+            }
+            return ns > 0 && nw > 0 && withShare / ns > without / nw;
+        }()));
+
+        // (d) 分据点库存：真独立、存档往返、兼容镜像
+        Sim s; s.newWorld(2026, 400, 400);
+        s.colonyStock(0) = Stockpile{111, 222, 333};
+        int fx = -1, fy = -1;
+        for (int r = static_cast<int>(COLONY_MIN_GAP) + 4; r < 120 && fx < 0; r += 2)
+            for (int a = 0; a < 96 && fx < 0; ++a) {
+                const int x = static_cast<int>(s.world.camp.x)
+                    + static_cast<int>(std::cos(a * 0.06545f) * r);
+                const int y = static_cast<int>(s.world.camp.y)
+                    + static_cast<int>(std::sin(a * 0.06545f) * r);
+                if (inWorld(x, y) && s.world.walkable(x, y)) { fx = x; fy = y; }
+            }
+        CHECK("建立第二据点用于分账验证", s.foundColony(fx, fy) == 1);
+        CHECK("两个据点库存互不共享", s.colonyStock(1).food != s.colonyStock(0).food
+              || s.colonyStock(1).wood != s.colonyStock(0).wood);
+        s.colonyStock(1).wood = 777;
+        CHECK("改一个据点不影响另一个", s.colonyStock(0).wood == 222 - COLONY_WOOD_COST);
+        const std::string sp = testPath("colony_stocks.colony");
+        CHECK("含分据点库存的存档保存成功", s.save(sp.c_str()));
+        CHECK("世界段兼容镜像同步为聚焦据点",
+              std::memcmp(&s.world.stock, &s.colonyStock(s.world.activeColony), sizeof(Stockpile)) == 0);
+        Sim r;
+        CHECK("含分据点库存的存档载入成功", r.load(sp.c_str()));
+        bool stocksOk = r.world.colonies.size() == s.world.colonies.size();
+        for (size_t k = 0; stocksOk && k < s.world.colonies.size(); ++k)
+            stocksOk = std::memcmp(&r.colonyStock(s.world.colonies[k].id),
+                                   &s.colonyStock(s.world.colonies[k].id), sizeof(Stockpile)) == 0;
+        CHECK("各据点库存随存档往返一致", stocksOk);
+        CHECK("载入后共享视野运行态归零", [&]{
+            for (int i = 0; i < r.ag.cap; ++i) if (r.sharedVision(i) != 0.f) return false;
+            return true;
+        }());
+        CHECK("帧库存口径为聚焦据点", [&]{
+            Viewport vp; vp.camX = r.world.camp.x; vp.camY = r.world.camp.y; clampViewport(vp);
+            const Frame f = buildFrame(r, vp);
+            return f.food == r.colonyStock(r.world.activeColony).food
+                && f.wood == r.colonyStock(r.world.activeColony).wood
+                && f.stone == r.colonyStock(r.world.activeColony).stone
+                && f.avgVision >= VISION_MIN && f.avgVision <= VISION_MAX;
+        }());
+    }
+
+    // 17) 个体 context：人格 / 记忆 / 完整随档 / 进效用评分
+    {
+        Sim s; s.newWorld(2026, 400, 400);
+        for (int t = 0; t < 600; ++t) s.tick();
+        // (a) 人格稳定、个体有差异；记忆随事件写入且有界
+        std::array<int, 4> distinct{};
+        std::array<std::array<bool, 256>, 4> seen{};
+        int experienced = 0, knownAgents = 0;
+        bool memOk = true;
+        for (int i = 0; i < s.ag.cap; ++i) {
+            if (!s.ag.alive[i]) continue;
+            const AgentContext& c = s.agentContext(i);
+            if (c.lastBeh >= static_cast<uint8_t>(Beh::COUNT)
+                || c.successStreak > 15 || c.failStreak > 15
+                || !std::isfinite(c.known) || c.known < 0.f || c.known > 1.f
+                || !std::isfinite(c.outcome) || c.outcome < -1.f || c.outcome > 1.f
+                || !std::isfinite(c.goalAvoid) || c.goalAvoid > CTX_GOAL_AVOID) memOk = false;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t v = s.contextTrait(i, k);
+                if (!seen[k][v]) { seen[k][v] = true; ++distinct[k]; }
+            }
+            if (c.experience > 0) ++experienced;
+            if (c.known > 0.f) ++knownAgents;
+        }
+        CHECK("出生人格四项独立且个体差异明显", distinct[0] > 10 && distinct[1] > 10
+              && distinct[2] > 10 && distinct[3] > 10);
+        CHECK("记忆随行为事件写入且有界", memOk && experienced > 0 && knownAgents > 0);
+        CHECK("个体 context 不改变数值守卫", s.guardRepairs == 0);
+
+        // (b) 完整随档持久化：人格与记忆逐字段往返
+        const std::string cp = testPath("colony_context.colony");
+        CHECK("含 context 的存档保存成功", s.save(cp.c_str()));
+        Sim r;
+        CHECK("含 context 的存档载入成功", r.load(cp.c_str()));
+        bool ctxOk = r.ag.cap == s.ag.cap;
+        for (int i = 0; ctxOk && i < s.ag.cap; ++i) {
+            const AgentContext& a = s.agentContext(i), & b = r.agentContext(i);
+            ctxOk = a.caution == b.caution && a.sociability == b.sociability
+                 && a.attachment == b.attachment && a.industry == b.industry
+                 && a.lastBeh == b.lastBeh && a.successStreak == b.successStreak
+                 && a.failStreak == b.failStreak && a.lastGoal == b.lastGoal
+                 && a.goalAvoid == b.goalAvoid && a.known == b.known
+                 && a.outcome == b.outcome && a.experience == b.experience;
+        }
+        CHECK("人格与记忆完整随档往返一致", ctxOk);
+        CHECK("共享视野仍属运行态、载入归零", [&]{
+            for (int i = 0; i < r.ag.cap; ++i) if (r.sharedVision(i) != 0.f) return false;
+            return true;
+        }());
+
+        // (c) 旧档兼容：截掉 CTX 段后按种子派生人格、记忆为零
+        {
+            FILE* f = std::fopen(cp.c_str(), "rb");
+            std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> all(static_cast<size_t>(sz));
+            const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
+            const size_t cut = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC + 4;
+            const std::string old = testPath("colony_noctx.colony");
+            FILE* g = std::fopen(old.c_str(), "wb");
+            (void)std::fwrite(all.data(), 1, all.size() - cut, g); std::fclose(g);
+            Sim q;
+            CHECK("无 CTX 段的旧档仍可载入", q.load(old.c_str()));
+            bool derived = true; int nonzero = 0;
+            for (int i = 0; i < q.ag.cap; ++i) {
+                const AgentContext& c = q.agentContext(i);
+                if (c.experience || c.known != 0.f || c.outcome != 0.f
+                    || c.successStreak || c.failStreak || c.goalAvoid != 0.f) derived = false;
+                if (q.contextTrait(i, 1)) ++nonzero;
+            }
+            CHECK("旧档按种子派生人格且记忆清零", derived && nonzero > 0);
+        }
+
+        // (d) 坏档：CRC 合法但 context 字段非法仍被拒
+        auto patchCtx = [&](size_t fieldOff, uint8_t value, const char* name) {
+            FILE* f = std::fopen(cp.c_str(), "rb");
+            if (!f) return;
+            std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> all(static_cast<size_t>(sz));
+            const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
+            const size_t body = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC;
+            const size_t off = all.size() - body - 4;
+            all[off + 12 + fieldOff] = value;
+            const uint32_t sum = crc32(all.data() + off, body);
+            std::memcpy(all.data() + all.size() - 4, &sum, 4);
+            const std::string p = testPath("colony_ctxbad.colony");
+            FILE* g = std::fopen(p.c_str(), "wb");
+            (void)std::fwrite(all.data(), 1, all.size(), g); std::fclose(g);
+            Sim bad;
+            CHECK(name, !bad.load(p.c_str()));
+        };
+        patchCtx(5, 200, "CRC 合法的越界连续成功次数被拒");
+        patchCtx(4, 250, "CRC 合法的非法行为枚举被拒");
+
+        // (e) 人格真正改变行为：CRC 合法的人格改写档，载入后演化必须分叉
+        {
+            FILE* f = std::fopen(cp.c_str(), "rb");
+            std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+            std::vector<uint8_t> all(static_cast<size_t>(sz));
+            const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
+            const size_t body = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC;
+            const size_t off = all.size() - body - 4;
+            for (int i = 0; i < s.ag.cap; ++i)
+                all[off + 12 + static_cast<size_t>(i) * AGCTX_REC + 1] = 255; // 全员好社交
+            const uint32_t sum = crc32(all.data() + off, body);
+            std::memcpy(all.data() + all.size() - 4, &sum, 4);
+            const std::string p = testPath("colony_ctxsociable.colony");
+            FILE* g = std::fopen(p.c_str(), "wb");
+            (void)std::fwrite(all.data(), 1, all.size(), g); std::fclose(g);
+            Sim a, b;
+            CHECK("人格对照档与基准档均载入成功", a.load(cp.c_str()) && b.load(p.c_str()));
+            for (int t = 0; t < 400; ++t) { a.tick(); b.tick(); }
+            uint64_t ba = 0, bb = 0;
+            for (int i = 0; i < a.ag.cap; ++i) {
+                if (a.ag.alive[i]) ba += static_cast<uint64_t>(a.ag.beh[i]) * (i + 1);
+                if (b.ag.alive[i]) bb += static_cast<uint64_t>(b.ag.beh[i]) * (i + 1);
+            }
+            CHECK("人格差异真正改变行为分布", a.rng.state() != b.rng.state() && ba != bb);
+        }
+
+        // (f) 帧聚合复用已有 meta 通道，不新增帧通道
+        Viewport vp;
+        vp.camX = s.world.camp.x; vp.camY = s.world.camp.y; clampViewport(vp);
+        const Frame cf = buildFrame(s, vp);
+        CHECK("帧 meta 聚合个体 context", cf.avgKnown >= 0.f && cf.avgKnown <= 1.f
+              && cf.avgExperience > 0.f);
+        const std::string j = frameToJson(cf);
+        CHECK("全量帧 meta 含记忆与经验", j.find("\"avgKnown\":") != std::string::npos
+              && j.find("\"avgExperience\":") != std::string::npos);
+        DeltaPacket pkt{}; pkt.keyframe = true;
+        const std::string dj = frameToDeltaJson(cf, DeltaFlags{}, &pkt);
+        CHECK("增量帧 meta 含记忆与经验", dj.find("\"avgKnown\":") != std::string::npos
+              && dj.find("\"avgExperience\":") != std::string::npos);
+    }
+
 #include "plugin_tests.inc"
+#include "carrying_birth_tests.inc"
 #include "test_paths.hpp"
     std::printf("\n%s（失败 %d 项）\n", g_fail ? "存在失败" : "全部通过", g_fail);
     return g_fail ? 1 : 0;

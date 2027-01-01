@@ -53,6 +53,7 @@ F5 保存、F9 载入、N 新世界、F12 截图都真的生效（`make locale2e
 cp -a ~/storage/shared/colony-sim ~/colony-sim && cd ~/colony-sim
 make              # Termux 下默认等价于 make server
 make sdl          # 需要 SDL2 + Termux:X11 时才编原生窗口版
+make sdl3         # 需要 SDL3 3.4.0+ / SDL3_ttf / Termux:X11 时编原生窗口版（推荐新环境）
 pkg install -y sdl2 sdl2-ttf x11-repo   # 可选，原生前端用
 make test wstest deltatest               # 回归自检
 ./build/colony_server --port 8088 --agents 400 --fps 15
@@ -63,6 +64,7 @@ make test wstest deltatest               # 回归自检
 
 0. **共享存储 noexec**：脚本自动把项目搬进 `$HOME` 再编译运行；见文首警告。
 1. **默认目标切换**：检测到 `$TERMUX_VERSION` 或 `uname -o = Android` 时，`make` 直接构建 `server`（手机无 X11），原生 SDL 版改由 `make sdl` 显式构建。
+   **100fps 配置**（需 120Hz 高刷屏）：`./build/colony_server --port 8088 --agents 400 --fps 100`，浏览器打开 `http://localhost:8088/?fps=100`，按 `F3` 看「帧预算 / 达标」行；60Hz 屏物理上限为 60fps。
 2. **工具链**：Termux 主流是 `clang` 包，Makefile 在 `CXX` 未被显式指定时改用 `clang++`（GNU make 内建 `CXX=g++`，因此用 `$(origin CXX)` 判断而非 `?=`）。
 3. **无 `/tmp`**：Termux 的临时目录是 `$PREFIX/tmp`（`$TMPDIR`）。所有测试存档路径走 `tests/test_paths.hpp` 的 `testPath()`，e2e 脚本日志走 `$(TMPROOT)`，不再硬编码 `/tmp`。
 4. **bionic 兼容**：`MSG_NOSIGNAL` 缺失时退化为 0；POSIX `poll/fcntl/socket` 全可用；存档裸内存写入隐含小端，ARM64 也是小端，格式一致。

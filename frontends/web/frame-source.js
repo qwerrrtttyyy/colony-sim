@@ -100,6 +100,8 @@ export class RemoteFrameSource extends FrameSource {
     this.tileState = null;
     this.spriteMap = null;
     this.staticSlice = null;
+    this.tileB64 = null;
+    this.tileB64Dirty = true;
     this.seq = 0;
     this.resyncPending = false;
   }
@@ -108,7 +110,10 @@ export class RemoteFrameSource extends FrameSource {
   static emptyMeta() {
     return { time: 0, day: 1, clock: '00:00', dayFrac: 0, night: 0, pop: 0,
       births: 0, deaths: 0, huts: 0, happy: 0, tickMs: 0, food: 0, wood: 0, stone: 0,
-      paused: 0, speed: 1, evals: 0, queue: 0, exp: 0, selected: -1, fps: 0, frameMs: 0 };
+      paused: 0, speed: 1, evals: 0, queue: 0, exp: 0, selected: -1, fps: 0, frameMs: 0,
+      carrying: 0, crowd: 0, fertile: 0,
+      deathsHunger: 0, deathsThirst: 0, deathsAge: 0,
+      deathsDisease: 0, deathsCold: 0, deathsExhaustion: 0, deathsBirth: 0 };
   }
   // 丢帧 / 视口错位时请求服务端重发关键帧
   requestResync() {
@@ -116,6 +121,8 @@ export class RemoteFrameSource extends FrameSource {
     this.tileState = null;
     this.spriteMap = null;
     this.staticSlice = null;
+    this.tileB64 = null;
+    this.tileB64Dirty = true;
     this.cachedFrame = null;
     this.since = 0;
     this.seq = 0;              // 关键：不清零会对后续每个 delta 反复触发 resync
@@ -136,7 +143,10 @@ export class RemoteFrameSource extends FrameSource {
         ew[k] = (gx < W && gy < this.worldH && t < this.elev.length) ? this.elev[t] : 0;
       }
     }
-    this.staticSlice = { key, biome: encodeB64(bw), elev: encodeB64(ew) };
+    // 同时保留解码后的数组：CanvasRenderer 每帧需要 elev 做精灵抬升，
+    // 否则「merge 里 encodeB64 → render 里 decodeB64」是纯粹的往返浪费。
+    this.staticSlice = { key, biome: encodeB64(bw), elev: encodeB64(ew),
+                         biomeArr: bw, elevArr: ew };
     return this.staticSlice;
   }
 
@@ -145,6 +155,7 @@ export class RemoteFrameSource extends FrameSource {
       res: decodeB64(d.tiles.res), ripe: decodeB64(d.tiles.ripe),
       building: decodeB64(d.tiles.building)
     };
+    this.tileB64Dirty = true;
     this.spriteMap = new Map();
     for (const sp of decodeSprites(d.sprites)) {
       const x = sp[0], y = sp[1];
@@ -161,6 +172,7 @@ export class RemoteFrameSource extends FrameSource {
 
   applyDelta(d, n) {
     const tb = decodeB64(d.tdelta || '');
+    if (tb.length) this.tileB64Dirty = true;
     for (let i = 0; i + 4 < tb.length; i += 5) {
       const idx = tb[i] | (tb[i + 1] << 8);
       if (idx >= n) continue;
@@ -210,17 +222,29 @@ export class RemoteFrameSource extends FrameSource {
     else this.initKeyframe(d, v, n);
     const sl = this.staticSliceFor(v, n);
     const prev = this.cachedFrame;
-    const sprites = [...this.spriteMap.values()];
+    // 复用精灵数组容器：100fps × 1000 精灵时，每帧新建数组会造成明显 GC 抖动
+    const sprites = this.spriteArr || (this.spriteArr = []);
+    sprites.length = 0;
+    for (const sp of this.spriteMap.values()) sprites.push(sp);
     sprites.sort((a, b) => (a[0] + a[1]) - (b[0] + b[1]));
+    // 动态三通道只在瓦片真的变过时重编码；Canvas 渲染器不消费它们
+    if (!this.tileB64 || this.tileB64Dirty) {
+      this.tileB64 = {
+        res: encodeB64(this.tileState.res),
+        ripe: encodeB64(this.tileState.ripe),
+        building: encodeB64(this.tileState.building)
+      };
+      this.tileB64Dirty = false;
+    }
     this.cachedFrame = {
+      elevArr: sl.elevArr, biomeArr: sl.biomeArr,
       version: d.version,
       selected: d.selected === undefined ? (prev && prev.selected) ?? -1 : d.selected,
       meta: d.meta || (prev && prev.meta) || RemoteFrameSource.emptyMeta(),
       view: v,
       tiles: {
         biome: sl.biome, elev: sl.elev,
-        res: encodeB64(this.tileState.res), ripe: encodeB64(this.tileState.ripe),
-        building: encodeB64(this.tileState.building)
+        res: this.tileB64.res, ripe: this.tileB64.ripe, building: this.tileB64.building
       },
       minimap: this.minimapB64,
       sprites,
@@ -229,7 +253,9 @@ export class RemoteFrameSource extends FrameSource {
       log: d.log || (prev && prev.log) || [],
       history: d.history || (prev && prev.history) || null,
       colonies: d.colonies || (prev && prev.colonies) || null,
-      climate: d.climate || (prev && prev.climate) || null
+      climate: d.climate || (prev && prev.climate) || null,
+      // 会议纪要走 1Hz stats 通道（关键帧必带），非统计帧沿用上一份
+      council: d.council || (prev && prev.council) || null
     };
     this.since = d.seq;
     this.seq = d.seq;
@@ -425,15 +451,24 @@ export class JsonFileFrameSource extends FrameSource {
         v.camY = Math.max(4, Math.min(252, v.camY - (c.b / 16 - c.a / 32) / z));
         break;
       }
-      case CMD.Select:
-        d.meta.selected = -1;
+      case CMD.Select: {
+        d.meta.selected = -1; d.sel = null; d.selected = -1;
         for (const s of d.sprites) {
           if (s[6] < 0 || s[2] !== 8) continue;
           const dx = s[0] - c.a, dy = s[1] - c.b;
-          if (dx * dx + dy * dy < 0.81) { d.meta.selected = s[6]; break; }
+          if (dx * dx + dy * dy < 0.81) {
+            d.meta.selected = s[6]; d.selected = s[6];
+            // 离线快照只有精灵与 meta，没有逐人需求值；构造诚实的最小面板，
+            // bars 保持 null 让 DOM 侧显示「快照不含需求数据」而不是编造数值。
+            d.sel = { title: `居民 #${s[6]} · 离线回放`,
+                      sub: `快照位置 (${Math.floor(s[0])}, ${Math.floor(s[1])})`,
+                      bars: null };
+            break;
+          }
         }
         break;
-      case CMD.Escape: d.meta.selected = -1; break;
+      }
+      case CMD.Escape: d.meta.selected = -1; d.selected = -1; d.sel = null; break;
       case CMD.ToggleHelp: d.meta.showHelp = !d.meta.showHelp; break;
       case CMD.ToggleDebug: d.meta.showDebug = !d.meta.showDebug; break;
       default: break;

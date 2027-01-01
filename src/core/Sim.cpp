@@ -77,6 +77,7 @@ const char* behName(Beh b) {
         case Beh::Fish:        return "钓鱼";
         case Beh::Rest:        return "养伤休息";
         case Beh::Discuss:     return "议事商量";
+        case Beh::Mate:        return "生育";
         default: return "?";
     }
 }
@@ -92,6 +93,50 @@ const char* decreeName(Decree d) {
     }
 }
 
+Beh decreeBehavior(Decree d) {
+    switch (d) {
+        case Decree::Quarry:  return Beh::GatherStone;
+        case Decree::Lumber:  return Beh::ChopWood;
+        case Decree::Fish:    return Beh::Fish;
+        case Decree::Build:   return Beh::BuildHut;
+        case Decree::Recover: return Beh::Rest;
+        default:              return Beh::COUNT;   // 无决议：无目标行为
+    }
+}
+
+// 旧档没有 CTX 段时按 look + seed 纯函数派生人格，不消耗随机流，确定性。
+AgentContext deriveContext(uint16_t look, uint64_t seed) {
+    AgentContext c;
+    const uint64_t h = climateHash(seed ^ static_cast<uint64_t>(look), 17, 0x435458ull);
+    c.caution     = static_cast<uint8_t>((h >> 0)  & 0xFF);
+    c.sociability = static_cast<uint8_t>((h >> 8)  & 0xFF);
+    c.attachment  = static_cast<uint8_t>((h >> 16) & 0xFF);
+    c.industry    = static_cast<uint8_t>((h >> 24) & 0xFF);
+    return c;
+}
+
+const char* councilReasonName(CouncilReason r) {
+    switch (r) {
+        case CouncilReason::FoodShortage:    return "粮食短缺";
+        case CouncilReason::StoneShortage:   return "石料不足";
+        case CouncilReason::WoodShortage:    return "木材不足";
+        case CouncilReason::HousingShortage: return "住房不足";
+        case CouncilReason::LowMorale:       return "士气低落";
+        default:                             return "维持现状";
+    }
+}
+
+CouncilReason reasonForDecree(Decree d) {
+    switch (d) {
+        case Decree::Fish:    return CouncilReason::FoodShortage;
+        case Decree::Quarry:  return CouncilReason::StoneShortage;
+        case Decree::Lumber:  return CouncilReason::WoodShortage;
+        case Decree::Build:   return CouncilReason::HousingShortage;
+        case Decree::Recover: return CouncilReason::LowMorale;
+        default:              return CouncilReason::StatusQuo;
+    }
+}
+
 // ---------- Agents ----------
 void Agents::resize(int n) {
     // 模板 lambda + fold：SoA 所有列统一扩容，新增列只改这一处清单
@@ -99,7 +144,7 @@ void Agents::resize(int n) {
     grow(x, y, age,
          hunger, thirst, fatigue, health, happiness, mood, speed,
          alive, beh, face, anim, hut, target,
-         waitT, evalT, socialCd, look,
+         waitT, evalT, socialCd, birthCd, look,
          task, path, pathAt, pathState);
     cap = n;
 }
@@ -287,7 +332,7 @@ void PathFinder::process(const World& w, Agents& ag) {
 // ---------- Sim 基础 ----------
 void Sim::addLog(const std::string& s) {
     log.push_back("[" + std::to_string(day) + "天 " + clockStr() + "] " + s);
-    while (log.size() > 6) log.pop_front();
+    while (log.size() > 12) log.pop_front();   // 生育/死因日志增多后仍留得住商队等低频事件
 }
 
 const char* Sim::clockStr() const {
@@ -303,7 +348,7 @@ void Sim::rebuildFreeSlots() {
     for (int i = 0; i < ag.cap; ++i) if (!ag.alive[i]) freeSlots_.push(i);
 }
 
-int Sim::spawnAgent(Vec2 pos) {
+int Sim::spawnAgent(Vec2 pos, float age, int colony) {
     int id = -1;
     if (!freeSlots_.empty()) { id = freeSlots_.top(); freeSlots_.pop(); }
     if (id < 0) {
@@ -311,13 +356,14 @@ int Sim::spawnAgent(Vec2 pos) {
         id = ag.cap;
         ag.resize(ag.cap + 1);
     }
+    const bool newborn = age >= 0.f;   // 生育产生的新生儿：0 岁起算、体质更弱
     ag.x[id] = pos.x; ag.y[id] = pos.y;
-    ag.age[id] = rng.range(SPAWN_AGE_MIN, SPAWN_AGE_MAX);
-    ag.hunger[id] = rng.range(8, 38);
-    ag.thirst[id] = rng.range(8, 38);
-    ag.fatigue[id] = rng.range(4, 28);
-    ag.health[id] = rng.range(82, 100);
-    ag.happiness[id] = rng.range(55, 75);
+    ag.age[id] = newborn ? 0.f : rng.range(SPAWN_AGE_MIN, SPAWN_AGE_MAX);
+    ag.hunger[id] = newborn ? rng.range(5, 15) : rng.range(8, 38);
+    ag.thirst[id] = newborn ? rng.range(5, 15) : rng.range(8, 38);
+    ag.fatigue[id] = newborn ? 0.f : rng.range(4, 28);
+    ag.health[id] = newborn ? rng.range(70, 85) : rng.range(82, 100);
+    ag.happiness[id] = newborn ? rng.range(65, 80) : rng.range(55, 75);
     ag.mood[id] = 0;
     ag.speed[id] = 2.3f * rng.range(0.85f, 1.15f);
     ag.alive[id] = 1;
@@ -325,11 +371,21 @@ int Sim::spawnAgent(Vec2 pos) {
     ag.face[id] = 2; ag.anim[id] = 0;
     ag.hut[id] = -1; ag.target[id] = -1;
     ag.waitT[id] = 0; ag.evalT[id] = rng.range(0, 0.5f); ag.socialCd[id] = rng.range(0, 10);
+    // 新生儿需在成年后才可生育；初始居民错峰冷却，避免开局全员同时排队生育
+    ag.birthCd[id] = newborn ? FERTILE_AGE_MIN : rng.range(0, BIRTH_COOLDOWN);
     ag.look[id] = static_cast<uint16_t>(rng.next() & 0xFFFF);
     ag.task[id].reset();
     ag.path[id].clear(); ag.pathAt[id] = 0; ag.pathState[id] = 0;
     if (static_cast<int>(agColony.size()) < ag.cap) agColony.resize(ag.cap, 0);
-    agColony[id] = static_cast<uint8_t>(world.activeColony);
+    if (static_cast<int>(sharedVis_.size()) < ag.cap) sharedVis_.resize(ag.cap, 0.f);
+    if (static_cast<int>(ctx_.size()) < ag.cap) ctx_.resize(ag.cap);
+    if (static_cast<int>(localCrowd_.size()) < ag.cap) localCrowd_.resize(ag.cap, 0.f);
+    localCrowd_[id] = 0.f;
+    agColony[id] = static_cast<uint8_t>(colony >= 0 ? colony : world.activeColony);
+    sharedVis_[id] = 0.f;
+    // 出生人格：由 (世界种子, 出生外观种子) 哈希派生，与旧档回填同源。
+    // 刻意不额外消费 rng，避免新增机制把全局随机流基线整体推移。
+    ctx_[id] = deriveContext(ag.look[id], world.seed);
     return id;
 }
 
@@ -351,8 +407,12 @@ void Sim::newWorld(uint64_t seed, int initialPop, int cap) {
     hutCount = 0;
     stats = Stats{};
     log.clear();
-    natureAcc_ = 0; birthAcc_ = 0; decayAcc_ = 0;
-    councilCd_ = 0; decree = DecreeState{};
+    natureAcc_ = 0; decayAcc_ = 0;
+    councilCd_ = 0; decree = DecreeState{}; councilHistory.clear();
+    sharedVis_.assign(static_cast<size_t>(ag.cap), 0.f);
+    ctx_.assign(static_cast<size_t>(ag.cap), AgentContext{});
+    colonyPops_.fill(0); colonyHuts_.fill(0); colonyCaps_.fill(0); colonyCrowd_.fill(0.f);
+    localCrowd_.assign(static_cast<size_t>(ag.cap), 0.f);
     history.clear(); historyHead = 0; sampleAcc_ = 0;
     const int cx = static_cast<int>(world.camp.x), cy = static_cast<int>(world.camp.y);
     int spawned = 0;
@@ -397,6 +457,13 @@ std::string Sim::coloniesJson() const {
         + ",\"tradeDeals\":" + std::to_string(tradeDeals)
         + ",\"caravans\":" + std::to_string(caravans.size())
         + ",\"list\":[";
+    // 一次遍历统计全部据点人口：旧实现对每个据点各扫一遍 ag.cap（24×1200）
+    std::array<int, MAX_COLONIES> pops{};
+    for (int i = 0; i < ag.cap; ++i) {
+        if (!ag.alive[i]) continue;
+        const int c = colonyOf(i);
+        if (c >= 0 && c < MAX_COLONIES) ++pops[c];
+    }
     for (size_t k = 0; k < world.colonies.size(); ++k) {
         const Colony& c = world.colonies[k];
         if (k) o += ',';
@@ -406,7 +473,10 @@ std::string Sim::coloniesJson() const {
            + ",\"y\":" + std::to_string(static_cast<int>(c.center.y))
            + ",\"day\":" + std::to_string(c.foundedDay)
            + ",\"tint\":" + std::to_string(c.tint)
-           + ",\"pop\":" + std::to_string(colonyPop(c.id)) + "}";
+           + ",\"pop\":" + std::to_string(c.id >= 0 && c.id < MAX_COLONIES ? pops[c.id] : 0)
+           + ",\"food\":" + std::to_string(c.stock.food)
+           + ",\"wood\":" + std::to_string(c.stock.wood)
+           + ",\"stone\":" + std::to_string(c.stock.stone) + "}";
     }
     return o + "]}";
 }
@@ -429,31 +499,17 @@ int Sim::foundColony(int x, int y) {
     for (const auto& c : world.colonies)
         if (dist2(c.center, {static_cast<float>(x), static_cast<float>(y)})
             < COLONY_MIN_GAP * COLONY_MIN_GAP) return -1;
-    if (world.stock.food < COLONY_FOOD_COST || world.stock.wood < COLONY_WOOD_COST
-        || world.stock.stone < COLONY_STONE_COST) return -1;
     const int src = world.activeColony;
+    const Stockpile& srcStock = colonyStock(src);
+    if (srcStock.food < COLONY_FOOD_COST || srcStock.wood < COLONY_WOOD_COST
+        || srcStock.stone < COLONY_STONE_COST) return -1;
     if (colonyPop(src) < COLONY_SETTLERS + 4) return -1;
 
-    // 可达性：必须是与主殖民地同一块连通陆地，不能把据点开在够不着的荒岛
-    {
-        std::vector<uint8_t> seen(WORLD_W * WORLD_H, 0);
-        std::vector<int> q;
-        const int sx = static_cast<int>(world.camp.x), sy = static_cast<int>(world.camp.y);
-        const int s = tileIdx(sx, sy);
-        seen[s] = 1; q.push_back(s);
-        for (size_t h = 0; h < q.size(); ++h) {
-            const int u = q[h], ux = u % WORLD_W, uy = u / WORLD_W;
-            if (u == t) break;
-            for (auto [dx, dy] : std::array<std::pair<int, int>, 4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
-                const int nx = ux + dx, ny = uy + dy;
-                if (!inWorld(nx, ny)) continue;
-                const int v = tileIdx(nx, ny);
-                if (seen[v] || !world.stepOk(ux, uy, nx, ny)) continue;
-                seen[v] = 1; q.push_back(v);
-            }
-        }
-        if (!seen[t]) return -1;
-    }
+    // 可达性：必须与当前营地同块连通陆地，不能把据点开在够不着的荒岛。
+    // 复用 World 的连通陆掩码（生成期由最大连通域直接给出，载入/建屋后懒重建），
+    // 不再每次建城做一次全图 BFS + 64KB 临时分配。
+    world.ensureReach();
+    if (t >= static_cast<int>(world.reach.size()) || !world.reach[t]) return -1;
 
     // 定居者：从当前殖民地挑出 COLONY_SETTLERS 名居民，迁到新中心附近
     std::vector<int> settlers;
@@ -461,7 +517,13 @@ int Sim::foundColony(int x, int y) {
         if (ag.alive[i] && colonyOf(i) == src) settlers.push_back(i);
     if (static_cast<int>(settlers.size()) < COLONY_SETTLERS) return -1;
 
-    const int id = world.colonies.back().id + 1;
+    // 最小未用 id：旧实现取 back().id + 1，载入稀疏/乱序 id 的档后可能 >= MAX_COLONIES
+    std::array<bool, MAX_COLONIES> used{};
+    for (const auto& e : world.colonies)
+        if (e.id >= 0 && e.id < MAX_COLONIES) used[e.id] = true;
+    int id = -1;
+    for (int k = 0; k < MAX_COLONIES; ++k) if (!used[k]) { id = k; break; }
+    if (id < 0) return -1;
     Colony c;
     c.id = id;
     c.center = {static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f};
@@ -479,22 +541,32 @@ int Sim::foundColony(int x, int y) {
                 if (world.res[j] != 0) world.setRes(j, Res::None);
             }
     world.setBuilding(t, Building::Campfire);
-    world.stock.food -= COLONY_FOOD_COST;
-    world.stock.wood -= COLONY_WOOD_COST;
-    world.stock.stone -= COLONY_STONE_COST;
+    Stockpile& pay = colonyStock(src);
+    pay.food -= COLONY_FOOD_COST;
+    pay.wood -= COLONY_WOOD_COST;
+    pay.stone -= COLONY_STONE_COST;
     world.colonies.push_back(c);
+    world.rebuildColonyIndex();
     world.terrain.colonyCount = static_cast<uint32_t>(world.colonies.size());
 
-    // 迁移：清掉旧路径/协程/小屋归属，落到新中心附近的可行走格
+    // 迁移：清掉旧路径/协程/小屋归属，落到新中心附近「可达且在据点半径内」的格。
+    // 旧实现只查 walkable，可能把居民丢进被悬崖/河流隔开的孤岛格而永久卡住。
+    world.ensureReach();
     int placed = 0;
     for (int k = 0; k < static_cast<int>(settlers.size()); ++k) {
         const int a = settlers[k];
+        bool landed = false;
         for (int try_ = 0; try_ < 24; ++try_) {
             const int nx = x + rng.irange(-4, 4), ny = y + rng.irange(-4, 4);
-            if (!world.walkable(nx, ny)) continue;
+            if (!inWorld(nx, ny) || !world.walkable(nx, ny)) continue;
+            const int j = tileIdx(nx, ny);
+            if (j >= static_cast<int>(world.reach.size()) || !world.reach[j]) continue;
+            if (dist2({nx + 0.5f, ny + 0.5f}, c.center) > COLONY_RADIUS * COLONY_RADIUS) continue;
             ag.x[a] = nx + 0.5f; ag.y[a] = ny + 0.5f;
+            landed = true;
             break;
         }
+        if (!landed) { ag.x[a] = c.center.x; ag.y[a] = c.center.y; }  // 中心已验可达
         agColony[a] = static_cast<uint8_t>(id);
         ag.task[a].reset();
         ag.path[a].clear(); ag.pathAt[a] = 0; ag.pathState[a] = 0;
@@ -588,8 +660,9 @@ void Sim::tickClimate() {
         if (c.t < 1.f) { ++k; continue; }
         const Colony* b = world.colony(c.to);
         if (b) {
-            if (c.goodsType == 1) world.stock.wood += c.goods;
-            else                  world.stock.stone += c.goods;
+            Stockpile& dst = colonyStock(c.to);
+            if (c.goodsType == 1) dst.wood += c.goods;
+            else                  dst.stone += c.goods;
             ++tradeDeals;
             for (int i = 0; i < ag.cap; ++i)
                 if (ag.alive[i]) ag.mood[i] = std::min(12.f, ag.mood[i] + 1.5f);
@@ -602,8 +675,8 @@ void Sim::tickClimate() {
     if (caravanAcc_ < CARAVAN_INTERVAL) return;
     caravanAcc_ = 0;
     if (world.colonyCount() < 2 || static_cast<int>(caravans.size()) >= MAX_CARAVANS) return;
-    if (world.stock.food <= CARAVAN_FOOD_COST + 10) return;
     const int src = world.activeColony;
+    if (colonyStock(src).food <= CARAVAN_FOOD_COST + 10) return;
     const int pick = static_cast<int>(climateHash(world.seed, day * 31 + tradeDeals, 2)
                                      % static_cast<uint64_t>(world.colonyCount() - 1));
     int dst = -1, k = 0;
@@ -629,7 +702,7 @@ void Sim::tickClimate() {
         }
     c.goodsType = (rocky > forest) ? 2 : 1;
     c.goods = 2 + static_cast<int>(climateHash(world.seed, day, 3) % 4);
-    world.stock.food -= c.cargo;
+    colonyStock(src).food -= c.cargo;
     caravans.push_back(c);
     addLog("商队自 " + world.colonyName(src) + " 出发前往 " + world.colonyName(dst));
 }
@@ -658,15 +731,47 @@ void Sim::killAgent(int id, const char* cause) {
     if (std::strcmp(cause, "脱水") == 0) ++stats.deathsThirst;
     else if (std::strcmp(cause, "饥饿") == 0) ++stats.deathsHunger;
     else if (std::strcmp(cause, "衰老") == 0) ++stats.deathsAge;
+    else if (std::strcmp(cause, "疫病") == 0) ++stats.deathsDisease;
+    else if (std::strcmp(cause, "失温") == 0) ++stats.deathsCold;
+    else if (std::strcmp(cause, "过劳") == 0) ++stats.deathsExhaustion;
+    else if (std::strcmp(cause, "难产") == 0) ++stats.deathsBirth;
     addLog("一位居民死亡（" + std::string(cause) + "）");
 }
 
 // ---------- 需求 ----------
 void Sim::updateNeeds(float dt) {
-    const float foodSafety = 6.f * clampf(
-        world.stock.food / (stats.pop * 0.4f + 1.f), 0.f, 1.f);
+    // 一次遍历同时统计各据点人口与房屋，推导「单位面积容人限制」的承载量；
+    // 不新增 O(cap) 遍历，效用评分 / 生育 / 帧诊断都复用这份缓存。
+    std::array<int, MAX_COLONIES> pops{}, huts{};
     for (int i = 0; i < ag.cap; ++i) {
         if (!ag.alive[i]) continue;
+        const int c = colonyOf(i);
+        if (c >= 0 && c < MAX_COLONIES) { ++pops[c]; if (ag.hut[i] >= 0) ++huts[c]; }
+    }
+    colonyPops_ = pops; colonyHuts_ = huts;
+    constexpr float kPi = 3.14159265f;
+    for (int c = 0; c < MAX_COLONIES; ++c) {
+        const int base = static_cast<int>(kPi * COLONY_RADIUS * COLONY_RADIUS / COLONY_AREA_PER_PERSON);
+        const int cap = std::max(MIN_COLONY_CAPACITY, base + HUT_CAPACITY_BONUS * huts[c]);
+        colonyCaps_[c] = cap;
+        colonyCrowd_[c] = std::min(CROWD_MAX_PRESSURE,
+            std::max(0.f, static_cast<float>(pops[c]) / static_cast<float>(cap) - 1.f));
+    }
+    // 局部密度每 12 tick 错峰刷新一次：既让疫病能感知人群聚集，又不让每人每帧扫空间桶
+    if (static_cast<int>(localCrowd_.size()) < ag.cap) localCrowd_.resize(ag.cap, 0.f);
+    for (int i = 0; i < ag.cap; ++i) {
+        if (!ag.alive[i] || (animTick_ + static_cast<uint64_t>(i)) % 12 != 0) continue;
+        localCrowd_[i] = static_cast<float>(localCrowd(
+            static_cast<int>(ag.x[i]), static_cast<int>(ag.y[i])));
+    }
+    // 恶劣天气下无屋、夜间且体弱者会失温；天气强度每日变化但此刻为常量
+    const bool coldSnap = (season() == Season::Winter || weather == Weather::Snow
+                           || weather == Weather::Storm) && night();
+    for (int i = 0; i < ag.cap; ++i) {
+        if (!ag.alive[i]) continue;
+        const Stockpile& st = agentStock(i);
+        const float foodSafety = 6.f * clampf(
+            st.food / (pops[colonyOf(i)] * 0.4f + 1.f), 0.f, 1.f);
         ag.age[i] += dt;
         // 寿终正寝：年龄超过个体寿命上限直接走统一的死亡路径
         if (ag.age[i] >= lifeSpanOf(i)) { killAgent(i, "衰老"); continue; }
@@ -674,6 +779,7 @@ void Sim::updateNeeds(float dt) {
         const bool sleeping = ag.beh[i] == static_cast<uint8_t>(Beh::SleepGround)
                            || ag.beh[i] == static_cast<uint8_t>(Beh::SleepHut);
         const float meta = sleeping ? 0.4f : 1.f;
+        ag.birthCd[i] = std::max(0.f, ag.birthCd[i] - dt);
         ag.hunger[i] = clampf(ag.hunger[i] + 0.5f * meta * dt, 0, 100);
         ag.thirst[i] = clampf(ag.thirst[i] + 0.65f * meta * dt, 0, 100);
         if (sleeping) ag.fatigue[i] = clampf(ag.fatigue[i] - 7.f * dt, 0, 100);
@@ -685,19 +791,48 @@ void Sim::updateNeeds(float dt) {
         if (ag.hunger[i] < 65 && ag.thirst[i] < 65) dh += 0.9f + (sleeping ? 0.6f : 0.f);
         // 老年体力衰退：越接近寿命上限衰减越快，但最终由「寿终」统一收口
         if (elder) dh -= 0.10f + 0.26f * smooth01(ELDER_AGE, lifeSpanOf(i), ag.age[i]);
+        // ---- 新增死亡因素：都是确定性的健康衰减通道，最终统一由 health<=0 收口 ----
+        const int cid = colonyOf(i);
+        const float crowd = crowdOf(cid);
+        const float local = (i < static_cast<int>(localCrowd_.size())) ? localCrowd_[i] : 0.f;
+        // 疫病：据点超载越严重、局部越密集，传染压力越大（拥挤的直观代价）
+        const float epidemic = crowd * (0.6f + 0.4f * std::min(2.f, local / LOCAL_DENSITY_MAX));
+        dh -= CROWD_HEALTH_DRAIN * epidemic;
+        // 失温：冬季/雪/风暴 + 夜间 + 无屋 + 天气强度；有屋者完全免疫
+        const bool cold = coldSnap && ag.hut[i] < 0;
+        if (cold) dh -= COLD_HEALTH_DRAIN * (0.5f + 0.5f * weatherIntensity);
+        // 过劳：疲劳爆表还在劳作
+        const bool exhaust = !sleeping && ag.fatigue[i] > EXHAUST_FATIGUE;
+        if (exhaust) dh -= EXHAUST_HEALTH_DRAIN;
         ag.health[i] = clampf(ag.health[i] + dh * dt, 0, 100);
 
         ag.mood[i] = std::max(0.f, ag.mood[i] - 1.2f * dt);
         ag.socialCd[i] = std::max(0.f, ag.socialCd[i] - dt);
+        if (i < static_cast<int>(sharedVis_.size()))
+            sharedVis_[i] = std::max(0.f, sharedVis_[i] - dt);   // 共享知识会随时间遗忘
+        if (i < static_cast<int>(ctx_.size())) {
+            AgentContext& c = ctx_[i];
+            c.goalAvoid = std::max(0.f, c.goalAvoid - dt);
+            c.known *= 1.f - std::min(1.f, dt / CTX_KNOWN_DECAY);
+            c.outcome *= 1.f - std::min(1.f, dt / CTX_OUTCOME_DECAY);
+        }
         const float target = clampf(
             78.f - 0.35f * ag.hunger[i] - 0.35f * ag.thirst[i] - 0.25f * ag.fatigue[i]
             - 0.4f * (100.f - ag.health[i]) + (ag.hut[i] >= 0 ? 8.f : 0.f)
-            + (elder ? 4.f : 0.f) + foodSafety + ag.mood[i] + moraleBias(),
+            + (elder ? 4.f : 0.f) + foodSafety + ag.mood[i] + moraleBias()
+            - CROWD_MOOD_PENALTY * std::min(1.f, crowd),
             0.f, 100.f);
         ag.happiness[i] += (target - ag.happiness[i]) * std::min(1.f, dt * 0.25f);
 
         if (ag.health[i] <= 0) {
-            killAgent(i, ag.thirst[i] > 90 ? "脱水" : (ag.hunger[i] > 90 ? "饥饿" : "伤病"));
+            // 主导死因：先急症，再新增的环境/人口压力，最后才归为一般伤病
+            const char* cause = "伤病";
+            if (ag.thirst[i] > 90) cause = "脱水";
+            else if (ag.hunger[i] > 90) cause = "饥饿";
+            else if (cold) cause = "失温";
+            else if (exhaust) cause = "过劳";
+            else if (crowd > 0.35f) cause = "疫病";
+            killAgent(i, cause);
             continue;
         }
         // 紧急打断：濒死需求优先于一切当前行为
@@ -705,7 +840,7 @@ void Sim::updateNeeds(float dt) {
         if (ag.thirst[i] > 80 && cur != Beh::Drink) {
             if (findDrinkSpot(i, 24) >= 0) startBehavior(i, Beh::Drink);
         } else if (ag.hunger[i] > 84 && cur != Beh::Forage && cur != Beh::EatStock) {
-            startBehavior(i, world.stock.food > 0 ? Beh::EatStock : Beh::Forage);
+            startBehavior(i, agentStock(i).food > 0 ? Beh::EatStock : Beh::Forage);
         } else if (ag.health[i] < 25 && cur != Beh::Rest && ag.hunger[i] < 70 && ag.thirst[i] < 70) {
             startBehavior(i, Beh::Rest);
         }
@@ -748,6 +883,10 @@ void Sim::resumeTasks(float dt) {
         if (ag.waitT[i] > 0) continue;
         ag.task[i].resume();
         if (ag.task[i].done()) {
+            // 统一记忆钩子：走到目标算成功；寻路失败或没找到目标算失败并短期回避。
+            // pathState 在 startBehavior 里被重置，此处仍是本次协程最后的结果。
+            rememberOutcome(i, ag.pathState[i] == 3,
+                            ag.pathState[i] == 3 ? -1 : ag.target[i]);
             ag.task[i].reset();
             ag.beh[i] = static_cast<uint8_t>(Beh::Idle);
             ag.target[i] = -1;
@@ -762,11 +901,19 @@ void Sim::resumeTasks(float dt) {
 // ---------- 寻路辅助 ----------
 void Sim::startWalk(int id, int goalTile) {
     ag.target[id] = goalTile;
+    // 记忆：刚失败过的目标短期内不再重试，避免居民反复撞同一块不可达资源
+    if (id < static_cast<int>(ctx_.size())) {
+        const AgentContext& c = ctx_[id];
+        if (c.goalAvoid > 0.f && c.lastGoal == static_cast<uint16_t>(goalTile)) {
+            ag.pathState[id] = 4; return;
+        }
+    }
     ag.pathState[id] = pf.request(id, goalTile) ? 1 : 4;
 }
 
 int Sim::findDrinkSpot(int id, int maxR) const {
-    const int t = world.drink.nearest(static_cast<int>(ag.x[id]), static_cast<int>(ag.y[id]), maxR);
+    const int t = world.drink.nearest(static_cast<int>(ag.x[id]), static_cast<int>(ag.y[id]),
+                                      std::min(maxR, visionRadius(id)));
     return (t >= 0 && inColonyRange(id, t)) ? t : -1;
 }
 
@@ -828,17 +975,18 @@ void Sim::evaluateOne(int id) {
 
     const int bush = nearestFor(id, Res::Berry, 12);
     const bool bushOk = bush >= 0 && world.berryRipe[bush] == 1;
-    const int tree = nearestFor(id, Res::Tree, 14);
-    const int stone = nearestFor(id, Res::Stone, 14);
-    const bool drinkOk = findDrinkSpot(id, 16) >= 0;
+    const int tree = nearestFor(id, Res::Tree, decreeRadius(Beh::ChopWood, 14));
+    const int stone = nearestFor(id, Res::Stone, decreeRadius(Beh::GatherStone, 14));
+    const bool drinkOk = findDrinkSpot(id, decreeRadius(Beh::Fish, 16)) >= 0;
     const int partner = hash.nearestOther(ag, id, 9.f);
     const int pop = std::max(1, stats.pop);
+    const Stockpile& st = agentStock(id);
 
     auto need = [](float v, float start) { return smooth01(start, 95.f, v); };
     std::array<float, static_cast<size_t>(Beh::COUNT)> s{};
     s[static_cast<size_t>(Beh::Drink)]       = drinkOk ? need(thirst, 28) * 1.35f : 0;
     s[static_cast<size_t>(Beh::Forage)]      = bushOk ? need(hunger, 26) * 1.15f : 0;
-    s[static_cast<size_t>(Beh::EatStock)]    = world.stock.food > 0 ? need(hunger, 22) * 1.2f : 0;
+    s[static_cast<size_t>(Beh::EatStock)]    = st.food > 0 ? need(hunger, 22) * 1.2f : 0;
     const float sleepDrive = need(fatigue, 42) + (nt ? 0.28f : 0.f);
     s[static_cast<size_t>(Beh::SleepHut)]    = ag.hut[id] >= 0 ? sleepDrive * 1.2f : 0;
     s[static_cast<size_t>(Beh::SleepGround)] = sleepDrive * 0.95f;
@@ -846,34 +994,96 @@ void Sim::evaluateOne(int id) {
         ? std::min(0.5f, (55 - health) / 55.f * 1.2f) : 0;
     s[static_cast<size_t>(Beh::Socialize)]   = (partner >= 0 && ag.socialCd[id] <= 0)
         ? (1.f - happy / 100.f) * 0.55f + 0.08f : 0;
-    // 议事商量：全局冷却结束、附近有邻居、需求不紧急时发起；决议空缺时更渴望开会
+    // 议事商量：冷却结束、决议空缺、附近有邻居、需求不紧急时发起。
+    // 与 behDiscuss 的入口校验保持一致，决议期内不再让全员排队空跑寻路。
     s[static_cast<size_t>(Beh::Discuss)]     = (partner >= 0 && councilCd_ <= 0
-        && hunger < 70 && thirst < 70 && fatigue < 78)
-        ? 0.22f + (1.f - happy / 100.f) * 0.22f
-          + (decree.type == Decree::None ? 0.10f : 0.f) : 0;
+        && decree.type == Decree::None && hunger < 70 && thirst < 70 && fatigue < 78)
+        ? 0.22f + (1.f - happy / 100.f) * 0.22f + 0.10f : 0;
     const bool needsOk = hunger < 65 && thirst < 65 && fatigue < 75;
-    s[static_cast<size_t>(Beh::ChopWood)]    = (tree >= 0 && needsOk) ? (world.stock.wood < 40 ? 0.38f : 0.10f) : 0;
+    s[static_cast<size_t>(Beh::ChopWood)]    = (tree >= 0 && needsOk) ? (st.wood < 40 ? 0.38f : 0.10f) : 0;
     // 石料阈值随人口放大，使采石—建屋—库存形成反馈环
     const int stoneTarget = std::max(8, pop / 12);
     s[static_cast<size_t>(Beh::GatherStone)] = (stone >= 0 && needsOk)
-        ? (world.stock.stone < stoneTarget ? 0.30f : 0.05f) : 0;
-    s[static_cast<size_t>(Beh::BuildHut)]    = (ag.hut[id] < 0 && world.stock.wood >= 6
-        && world.stock.stone >= 2 && needsOk && hutCount < std::max(4, pop / 6))
+        ? (st.stone < stoneTarget ? 0.30f : 0.05f) : 0;
+    s[static_cast<size_t>(Beh::BuildHut)]    = (ag.hut[id] < 0 && st.wood >= 6
+        && st.stone >= 2 && needsOk && hutCount < std::max(4, pop / 6))
         ? 0.30f + rng.f01() * 0.05f : 0;
     // 钓鱼随库存饱和衰减：避免全员钓鱼、食物无限暴涨
-    const float foodSat = clampf(world.stock.food / (pop * 0.5f + 40.f), 0.f, 1.f);
+    const float foodSat = clampf(st.food / (pop * 0.5f + 40.f), 0.f, 1.f);
     s[static_cast<size_t>(Beh::Fish)]        = (drinkOk && hunger > 20) ? 0.12f + 0.40f * (1.f - foodSat) : 0;
+    // 生育：必须由居民主动发起，且同时满足「单位面积容人限制」的硬门槛。
+    // 与 behMate 的入口校验保持同一口径，避免选中却找不到可执行条件。
+    const int cid = colonyOf(id);
+    const float localHere = (id < static_cast<int>(localCrowd_.size())) ? localCrowd_[id] : 0.f;
+    const bool fertile = ag.age[id] >= FERTILE_AGE_MIN && ag.age[id] < FERTILE_AGE_MAX
+        && ag.birthCd[id] <= 0.f && partner >= 0 && ag.hut[id] >= 0
+        && hunger < 45 && thirst < 45 && fatigue < 60 && health > 60 && happy > 50
+        && st.food >= BIRTH_FOOD_COST
+        && cachedColonyPop(cid) < colonyCapacity(cid) && crowdOf(cid) <= 0.f
+        && localHere < LOCAL_DENSITY_MAX;
+    s[static_cast<size_t>(Beh::Mate)]        = fertile
+        ? 0.16f + 0.10f * clampf((happy - 50.f) / 50.f, 0.f, 1.f) : 0;
     s[static_cast<size_t>(Beh::Wander)]      = 0.12f + rng.f01() * 0.10f;
     s[static_cast<size_t>(Beh::Idle)]        = 0.05f;
-    // 商量出的共识：在有效期内给对应劳动行为加分，形成可见的群体倾向
-    switch (decree.type) {
-        case Decree::Quarry:  s[static_cast<size_t>(Beh::GatherStone)] += 0.22f; break;
-        case Decree::Lumber:  s[static_cast<size_t>(Beh::ChopWood)]    += 0.22f; break;
-        case Decree::Fish:    s[static_cast<size_t>(Beh::Fish)]         += 0.18f; break;
-        case Decree::Build:   s[static_cast<size_t>(Beh::BuildHut)]     += 0.20f; break;
-        case Decree::Recover: s[static_cast<size_t>(Beh::Rest)]         += 0.16f;
-                              s[static_cast<size_t>(Beh::SleepHut)]     += 0.10f; break;
-        default: break;
+    // 商量出的共识：只放大「本就可行」的行为，不越过需求 / 资源 / 地形门槛。
+    // 旧实现是在门槛之后无条件 +=，会把饥饿、疲劳、无石可采的居民推进行不通的行为；
+    // 现在 s[k]>0 才放大，既让决议真正改变倾向，也不破坏长跑数值稳定。
+    const auto boost = [&](Beh b) {
+        float& v = s[static_cast<size_t>(b)];
+        if (v > 0.f) v = v * DECREE_BOOST_MUL + DECREE_BOOST_ADD;
+    };
+    const Beh target = decreeBehavior(decree.type);
+    if (target != Beh::COUNT) {
+        boost(target);
+        if (decree.type == Decree::Recover) {
+            boost(Beh::SleepHut); boost(Beh::SleepGround); boost(Beh::Socialize);
+        }
+    }
+    // ---- 个体 context：人格与记忆真正参与效用评分 ----
+    // 与决议 boost 同口径：只缩放 s[k]>0 的项，绝不越过需求/资源/地形门槛。
+    if (id < static_cast<int>(ctx_.size())) {
+        const AgentContext& c = ctx_[id];
+        const auto trait = [](uint8_t v) { return static_cast<float>(v) / 255.f; };
+        const float cau = trait(c.caution), soc = trait(c.sociability),
+                    att = trait(c.attachment), ind = trait(c.industry);
+        auto scale = [&](Beh b, float factor) {
+            float& v = s[static_cast<size_t>(b)];
+            if (v > 0.f) v *= factor;
+        };
+        const float E = CTX_TRAIT_EFFECT, M = CTX_MEMORY_EFFECT;
+        // 出生人格：好社交 / 恋家 / 勤勉各自偏向不同行为族
+        scale(Beh::Socialize,   1.f + E * (soc - 0.5f));
+        scale(Beh::Discuss,     1.f + E * (soc - 0.5f));
+        scale(Beh::SleepHut,    1.f + E * (att - 0.5f));
+        scale(Beh::SleepGround, 1.f + E * (att - 0.5f));
+        scale(Beh::Rest,        1.f + E * (att - 0.5f));
+        scale(Beh::EatStock,    1.f + E * 0.5f * (att - 0.5f));
+        scale(Beh::Mate,        1.f + E * (att - 0.5f));
+        scale(Beh::ChopWood,    1.f + E * (ind - 0.5f));
+        scale(Beh::GatherStone, 1.f + E * (ind - 0.5f));
+        scale(Beh::BuildHut,    1.f + E * (ind - 0.5f));
+        scale(Beh::Fish,        1.f + E * 0.5f * (ind - 0.5f));
+        // 谨慎：夜间少游荡；失败回避同时在 startWalk 里生效
+        if (nt) scale(Beh::Wander, 1.f - E * 0.8f * cau);
+        // 近期成败：成功后更愿意继续探索与劳作，连续失败后趋于保守
+        const float outcomeMul = 1.f + M * c.outcome;
+        for (Beh b : {Beh::Wander, Beh::Forage, Beh::ChopWood,
+                      Beh::GatherStone, Beh::BuildHut, Beh::Fish})
+            scale(b, outcomeMul);
+        // 长期熟练度 + 已知资源点记忆：小幅强化劳作类行为
+        const float skill = 1.f + M * 0.5f * std::min(1.f, c.experience / 120.f);
+        const float knownMul = 1.f + M * 0.5f * c.known;
+        for (Beh b : {Beh::ChopWood, Beh::GatherStone, Beh::BuildHut, Beh::Fish})
+            scale(b, skill * knownMul);
+        // 连续成功/失败强化或抑制「最近做过的那类行为」（谨慎者抑制更明显）
+        if (c.lastBeh < static_cast<uint8_t>(Beh::COUNT)) {
+            const Beh lb = static_cast<Beh>(c.lastBeh);
+            if (c.successStreak > 0)
+                scale(lb, 1.f + M * std::min(1.f, c.successStreak / 8.f));
+            if (c.failStreak > 0)
+                scale(lb, 1.f - M * (0.5f + 0.5f * cau)
+                              * std::min(1.f, c.failStreak / 8.f));
+        }
     }
     s[static_cast<size_t>(cur)] += 0.07f;    // 滞回：避免行为抖动
 
@@ -892,6 +1102,7 @@ void Sim::startBehavior(int id, Beh b) {
     } slotScope{id};
     ag.task[id].reset();
     ag.beh[id] = static_cast<uint8_t>(b);
+    if (id < static_cast<int>(ctx_.size())) ctx_[id].lastBeh = static_cast<uint8_t>(b);
     ag.target[id] = -1;
     ag.pathState[id] = 0;
     switch (b) {
@@ -908,6 +1119,7 @@ void Sim::startBehavior(int id, Beh b) {
         case Beh::Fish:        ag.task[id] = behFish(id); break;
         case Beh::Rest:        ag.task[id] = behRest(id); break;
         case Beh::Discuss:     ag.task[id] = behDiscuss(id); break;
+        case Beh::Mate:        ag.task[id] = behMate(id); break;
         default: ag.waitT[id] = 0; ag.evalT[id] = 0.2f; return; // Idle：交给下次重估
     }
     ag.task[id].resume();
@@ -950,11 +1162,12 @@ Task Sim::behForage(int id) {
 }
 
 Task Sim::behEatStock(int id) {
-    startWalk(id, tileIdx(static_cast<int>(world.camp.x), static_cast<int>(world.camp.y)));
+    const Vec2 home = colonyCenter(colonyOf(id));
+    startWalk(id, tileIdx(static_cast<int>(home.x), static_cast<int>(home.y)));
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
     co_yield 30;
-    if (world.stock.food > 0) { --world.stock.food; ag.hunger[id] = std::max(0.f, ag.hunger[id] - 45.f); }
+    if (agentStock(id).food > 0) { --agentStock(id).food; ag.hunger[id] = std::max(0.f, ag.hunger[id] - 45.f); }
 }
 
 Task Sim::behDrink(int id) {
@@ -968,8 +1181,9 @@ Task Sim::behDrink(int id) {
 }
 
 Task Sim::behSleep(int id, bool inHut) {
+    const Vec2 home = colonyCenter(colonyOf(id));
     const int spot = inHut && ag.hut[id] >= 0 ? ag.hut[id]
-        : tileIdx(static_cast<int>(world.camp.x), static_cast<int>(world.camp.y));
+        : tileIdx(static_cast<int>(home.x), static_cast<int>(home.y));
     startWalk(id, spot);
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
@@ -987,11 +1201,16 @@ Task Sim::behSocialize(int id) {
     if (ag.alive[other] && dist2({ag.x[id], ag.y[id]}, {ag.x[other], ag.y[other]}) < 6.25f) {
         ag.mood[id] += 9.f; ag.mood[other] += 9.f;
         ag.socialCd[id] = 25.f; ag.socialCd[other] = 25.f;
+        // 信息交换：聊天双方互相告知附近的采集点，短期看得更远
+        if (id < static_cast<int>(sharedVis_.size()))
+            sharedVis_[id] = std::max(sharedVis_[id], SOCIAL_SHARE_DURATION);
+        if (other < static_cast<int>(sharedVis_.size()))
+            sharedVis_[other] = std::max(sharedVis_[other], SOCIAL_SHARE_DURATION);
     }
 }
 
 Task Sim::behChop(int id) {
-    const int t = nearestFor(id, Res::Tree, 16);
+    const int t = nearestFor(id, Res::Tree, decreeRadius(Beh::ChopWood, 16));
     if (t < 0) co_return;
     startWalk(id, t);
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
@@ -999,13 +1218,13 @@ Task Sim::behChop(int id) {
     co_yield 90;   // 伐木 3s
     if (world.res[t] == static_cast<uint8_t>(Res::Tree)) {
         world.setRes(t, Res::None);
-        world.stock.wood += 3;
+        agentStock(id).wood += 3;
         ag.mood[id] += 1.f;
     }
 }
 
 Task Sim::behGather(int id) {
-    const int t = nearestFor(id, Res::Stone, 16);
+    const int t = nearestFor(id, Res::Stone, decreeRadius(Beh::GatherStone, 16));
     if (t < 0) co_return;
     startWalk(id, t);
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
@@ -1013,12 +1232,12 @@ Task Sim::behGather(int id) {
     co_yield 100;
     if (world.res[t] == static_cast<uint8_t>(Res::Stone)) {
         world.setRes(t, Res::None);
-        world.stock.stone += 2;
+        agentStock(id).stone += 2;
     }
 }
 
 Task Sim::behBuildHut(int id) {
-    if (ag.hut[id] >= 0 || world.stock.wood < 6 || world.stock.stone < 2) co_return;
+    if (ag.hut[id] >= 0 || agentStock(id).wood < 6 || agentStock(id).stone < 2) co_return;
     const int site = findHutSite(id);
     if (site < 0) co_return;
     startWalk(id, site);
@@ -1026,9 +1245,9 @@ Task Sim::behBuildHut(int id) {
     if (ag.pathState[id] != 3) co_return;
     co_yield 150;   // 建造 5s
     if (world.building[site] == 0 && world.res[site] == 0
-        && world.stock.wood >= 6 && world.stock.stone >= 2) {
-        world.stock.wood -= 6;
-        world.stock.stone -= 2;
+        && agentStock(id).wood >= 6 && agentStock(id).stone >= 2) {
+        agentStock(id).wood -= 6;
+        agentStock(id).stone -= 2;
         world.setBuilding(site, Building::Hut, id);
         ++hutCount;
         ag.hut[id] = static_cast<int16_t>(site);
@@ -1038,19 +1257,20 @@ Task Sim::behBuildHut(int id) {
 }
 
 Task Sim::behFish(int id) {
-    const int spot = findDrinkSpot(id, 18);
+    const int spot = findDrinkSpot(id, decreeRadius(Beh::Fish, 18));
     if (spot < 0) co_return;
     startWalk(id, spot);
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
     co_yield 90;   // 垂钓 3s
-    if (rng.f01() < 0.9f) { world.stock.food += 1; ag.mood[id] += 2.f; }
+    if (rng.f01() < 0.9f) { agentStock(id).food += 1; ag.mood[id] += 2.f; }
     ag.hunger[id] = std::max(0.f, ag.hunger[id] - 8.f);
 }
 
 Task Sim::behRest(int id) {
+    const Vec2 home = colonyCenter(colonyOf(id));
     const int spot = ag.hut[id] >= 0 ? ag.hut[id]
-        : tileIdx(static_cast<int>(world.camp.x), static_cast<int>(world.camp.y));
+        : tileIdx(static_cast<int>(home.x), static_cast<int>(home.y));
     startWalk(id, spot);
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
@@ -1058,8 +1278,184 @@ Task Sim::behRest(int id) {
     ag.health[id] = std::min(100.f, ag.health[id] + 12.f);
 }
 
-// 议事商量：走到邻居处 → 聚集 → 按当前 colony 缺口形成短期共识 → 广播影响全体行为
+const AgentContext& Sim::agentContext(int id) const {
+    static const AgentContext empty{};
+    return (id >= 0 && id < static_cast<int>(ctx_.size())) ? ctx_[id] : empty;
+}
+uint8_t Sim::contextTrait(int id, int k) const {
+    const AgentContext& c = agentContext(id);
+    switch (k) {
+        case 0: return c.caution;
+        case 1: return c.sociability;
+        case 2: return c.attachment;
+        case 3: return c.industry;
+        default: return 0;
+    }
+}
+
+// 行为结束时的统一记忆写入：成功积累熟练度与「已知资源点」，失败记住目标并短期回避。
+// 由 resumeTasks 在协程 done 时调用一次，O(1)，不进每帧渲染热路径。
+void Sim::rememberOutcome(int id, bool success, int goalTile) {
+    if (id < 0 || id >= static_cast<int>(ctx_.size())) return;
+    AgentContext& c = ctx_[id];
+    if (success) {
+        c.successStreak = static_cast<uint8_t>(std::min(15, c.successStreak + 1));
+        c.failStreak = 0;
+        c.outcome = clampf(c.outcome + 0.20f, -1.f, 1.f);
+        c.known = clampf(c.known + 0.06f, 0.f, 1.f);
+        if (c.experience < 0xFFFFFFFFu) ++c.experience;
+    } else {
+        c.failStreak = static_cast<uint8_t>(std::min(15, c.failStreak + 1));
+        c.successStreak = 0;
+        c.outcome = clampf(c.outcome - 0.25f, -1.f, 1.f);
+        if (goalTile >= 0 && goalTile < WORLD_W * WORLD_H) {
+            c.lastGoal = static_cast<uint16_t>(goalTile);
+            c.goalAvoid = CTX_GOAL_AVOID;
+        }
+    }
+}
+
+// ---------- 单位面积容人限制 ----------
+// 缓存由 updateNeeds 每 tick 刷新；效用评分 / 生育判定 / 帧诊断都读同一份口径。
+int Sim::colonyCapacity(int colonyId) const {
+    if (colonyId < 0 || colonyId >= MAX_COLONIES) return MIN_COLONY_CAPACITY;
+    // 载入/换世界后首个 tick 之前缓存尚未刷新：给出不含房屋加成的基础承载量
+    if (colonyCaps_[colonyId] > 0) return colonyCaps_[colonyId];
+    constexpr float kPi = 3.14159265f;
+    return std::max(MIN_COLONY_CAPACITY,
+        static_cast<int>(kPi * COLONY_RADIUS * COLONY_RADIUS / COLONY_AREA_PER_PERSON));
+}
+int Sim::cachedColonyPop(int colonyId) const {
+    if (colonyId < 0 || colonyId >= MAX_COLONIES) return 0;
+    return colonyPops_[colonyId];
+}
+float Sim::crowdOf(int colonyId) const {
+    if (colonyId < 0 || colonyId >= MAX_COLONIES) return 0.f;
+    return colonyCrowd_[colonyId];
+}
+int Sim::localCrowd(int x, int y) const {
+    int n = 0;
+    const int r = LOCAL_DENSITY_RADIUS;
+    hash.forEachInRect(x - r, y - r, x + r, y + r, [&](int i) { if (ag.alive[i]) ++n; });
+    return n;
+}
+
+// 每据点独立库存：Colony::stock 是唯一真相。
+Stockpile& Sim::colonyStock(int colonyId) {
+    Colony* c = world.colony(colonyId);
+    return c ? c->stock : world.stock;   // 坏档/越界 id 兜底兼容镜像
+}
+const Stockpile& Sim::colonyStock(int colonyId) const {
+    const Colony* c = world.colony(colonyId);
+    return c ? c->stock : world.stock;
+}
+
+// 个体视野：夜间 / 恶劣天气 / 年长 / 低健康缩短，议事与社交的信息共享延长。
+// 返回切比雪夫半径，与 ResGrid::nearest 的 maxRing 口径一致；不落盘。
+int Sim::visionRadius(int id) const {
+    if (id < 0 || id >= ag.cap) return VISION_BASE;
+    float v = static_cast<float>(VISION_BASE);
+    if (night()) v *= VISION_NIGHT_MUL;
+    if (isElder(id)) v *= VISION_ELDER_MUL;
+    if (ag.health[id] < 50.f) v *= VISION_HEALTH_MUL;
+    if (weather == Weather::Fog || weather == Weather::Snow || weather == Weather::Storm)
+        v *= VISION_WEATHER_MUL;
+    if (sharedVision(id) > 0.f) v += static_cast<float>(VISION_SHARE_BONUS);
+    if (agentContext(id).known > 0.5f) v += static_cast<float>(CTX_KNOWN_VISION_BONUS);
+    return static_cast<int>(clampf(v, static_cast<float>(VISION_MIN), static_cast<float>(VISION_MAX)));
+}
+
+// 决议生效期间只放宽「目标行为」的资源搜索，且评分与协程共用同一加成，
+// 否则会出现效用评分选中了行为、协程却因半径 16 找不到资源而空转。
+int Sim::decreeRadius(Beh b, int base) const {
+    return (decree.type != Decree::None && decreeBehavior(decree.type) == b)
+        ? base + DECREE_SEARCH_BONUS : base;
+}
+
+// 议题紧迫度：全局缺口的可解释打分。提案与投票共用，避免「一个人拍板」。
+std::array<float, static_cast<size_t>(Decree::COUNT)> Sim::decreeUrgency() const {
+    constexpr size_t N = static_cast<size_t>(Decree::COUNT);
+    std::array<float, N> u{};
+    const int pop = std::max(1, stats.pop);
+    const int stoneTarget = std::max(8, pop / 12);
+    const float foodNeed = pop * 0.3f;
+    // 议事由当前聚焦据点的居民发起，议题缺口按该据点自己的库存算
+    const Stockpile& st = colonyStock(world.activeColony);
+    u[static_cast<size_t>(Decree::None)] = 0.35f;   // 维持现状基线
+    u[static_cast<size_t>(Decree::Fish)] =
+        clampf((foodNeed - static_cast<float>(st.food)) / (foodNeed + 1.f), 0.f, 1.f) * 1.2f;
+    u[static_cast<size_t>(Decree::Quarry)] =
+        clampf(static_cast<float>(stoneTarget - st.stone) / (stoneTarget + 1.f), 0.f, 1.f);
+    u[static_cast<size_t>(Decree::Lumber)] =
+        clampf((30.f - static_cast<float>(st.wood)) / 30.f, 0.f, 1.f) * 0.9f;
+    u[static_cast<size_t>(Decree::Build)] =
+        (hutCount < std::max(4, pop / 6) && st.wood >= 6 && st.stone >= 2)
+        ? 0.55f + 0.35f * clampf(static_cast<float>(std::max(4, pop / 6) - hutCount) / 20.f, 0.f, 1.f)
+        : 0.f;
+    u[static_cast<size_t>(Decree::Recover)] =
+        clampf((70.f - stats.avgHappy) / 70.f, 0.f, 1.f) * 0.8f + (night() ? 0.12f : 0.f);
+    return u;
+}
+
+// 遵守度：当前行为命中决议目标的人口占比。决议无效时恒为 0。
+float Sim::decreeAdherence() const {
+    if (decree.type == Decree::None || stats.pop <= 0) return 0.f;
+    const Beh target = decreeBehavior(decree.type);
+    int hit = 0;
+    for (int i = 0; i < ag.cap; ++i) {
+        if (!ag.alive[i]) continue;
+        const Beh b = static_cast<Beh>(ag.beh[i]);
+        if (b == target) ++hit;
+        else if (decree.type == Decree::Recover
+                 && (b == Beh::SleepHut || b == Beh::SleepGround || b == Beh::Socialize)) ++hit;
+    }
+    return 100.f * static_cast<float>(hit) / static_cast<float>(stats.pop);
+}
+
+// 会议纪要 + 当前决议诊断：帧 stats 通道与 /api/decree 共用同一份实现
+std::string Sim::councilJson() const {
+    constexpr size_t N = static_cast<size_t>(Decree::COUNT);
+    std::string o = "{\"capacity\":" + std::to_string(COUNCIL_HISTORY_CAPACITY)
+        + ",\"count\":" + std::to_string(councilHistory.size())
+        + ",\"meetings\":" + std::to_string(decree.meetings)
+        + ",\"adherence\":" + std::to_string(decree.adherence)
+        + ",\"reason\":\"" + councilReasonName(decree.reason) + "\""
+        + ",\"voters\":" + std::to_string(decree.voters)
+        + ",\"winnerVotes\":" + std::to_string(decree.winnerVotes)
+        + ",\"shared\":" + std::to_string(decree.shared)
+        + ",\"votes\":[";
+    for (size_t k = 0; k < N; ++k) {
+        if (k) o += ',';
+        o += std::to_string(decree.votes[k]);
+    }
+    o += "],\"records\":[";
+    for (size_t r = 0; r < councilHistory.size(); ++r) {
+        const auto& c = councilHistory[r];
+        if (r) o += ',';
+        o += "{\"i\":" + std::to_string(c.index)
+           + ",\"time\":" + std::to_string(c.time)
+           + ",\"day\":" + std::to_string(c.day)
+           + ",\"decree\":" + std::to_string(c.decree)
+           + ",\"reason\":" + std::to_string(c.reason)
+           + ",\"participants\":" + std::to_string(c.participants)
+           + ",\"elders\":" + std::to_string(c.elders)
+           + ",\"voters\":" + std::to_string(c.voters)
+           + ",\"winnerVotes\":" + std::to_string(c.winnerVotes)
+           + ",\"shared\":" + std::to_string(c.shared)
+           + ",\"votes\":[";
+        for (size_t k = 0; k < N; ++k) {
+            if (k) o += ',';
+            o += std::to_string(c.votes[k]);
+        }
+        o += "]}";
+    }
+    return o + "]}";
+}
+
+// 议事商量：走到邻居处 → 聚集 → 提案+加权投票 → 形成短期共识 → 广播影响全体行为
 Task Sim::behDiscuss(int id) {
+    // 决议有效期内不再另开一会；冷却期也不空跑寻路
+    if (councilCd_ > 0.f || decree.type != Decree::None) co_return;
     const int other = hash.nearestOther(ag, id, 9.f);
     if (other < 0) co_return;
     startWalk(id, tileIdx(static_cast<int>(ag.x[other]), static_cast<int>(ag.y[other])));
@@ -1067,37 +1463,164 @@ Task Sim::behDiscuss(int id) {
     if (ag.pathState[id] != 3) co_return;
     co_yield 75;   // 商量 2.5s（协程挂起，不占每帧轮询）
     if (!ag.alive[id]) co_return;
+    // 走路期间可能已有别的会议形成决议，重新校验全局状态
+    if (councilCd_ > 0.f || decree.type != Decree::None) co_return;
 
-    // 统计真正聚在一起的人，并给参与者心情/社交冷却反馈
+    constexpr size_t N = static_cast<size_t>(Decree::COUNT);
     const float ax = ag.x[id], ay = ag.y[id];
-    int participants = 0;
+    std::array<int, N> votes{};
+    int participants = 0, elders = 0, voters = 0;
+    const auto u = decreeUrgency();
+    // forEachInRect 按空间格序遍历，顺序确定 → 投票结果可复现
     hash.forEachInRect(static_cast<int>(ax) - 9, static_cast<int>(ay) - 9,
                        static_cast<int>(ax) + 9, static_cast<int>(ay) + 9, [&](int o) {
         if (!ag.alive[o] || dist2({ag.x[o], ag.y[o]}, {ax, ay}) > 81.f) return;
         ++participants;
         ag.mood[o] = std::min(20.f, ag.mood[o] + 4.f);
         ag.socialCd[o] = std::max(ag.socialCd[o], 20.f);
+        const bool elder = isElder(o);
+        if (elder) ++elders;
+        const int w = elder ? COUNCIL_ELDER_VOTE_WEIGHT : 1;
+        // 每人一票：全局紧迫度 + 由外观/编号派生的确定性小偏好
+        // （偏置幅度远小于缺口差，保证「按缺口议事」而非随机拍脑袋）
+        size_t pick = 0; float best = -1.f;
+        for (size_t k = 0; k < N; ++k) {
+            const uint32_t h = static_cast<uint32_t>(ag.look[o]) * 131u
+                + static_cast<uint32_t>(o) * 17u
+                + static_cast<uint32_t>(decree.meetings) * 7919u
+                + static_cast<uint32_t>(k) * 104729u;
+            const float score = u[k] + static_cast<float>(h % 9u) * 0.028f;
+            if (score > best) { best = score; pick = k; }
+        }
+        votes[pick] += w;
+        voters += w;
     });
-    if (participants < 2 || councilCd_ > 0.f) co_return;   // 至少两人，且全局冷却已结束
+    if (participants < COUNCIL_MIN_PARTICIPANTS || voters <= 0) co_return;
 
-    // 确定性议题：按当前库存 / 人口缺口选最紧迫的一项
-    const int pop = std::max(1, stats.pop);
-    const int stoneTarget = std::max(8, pop / 12);
-    Decree d = Decree::Recover;
-    if (world.stock.food < pop * 0.3f) d = Decree::Fish;
-    else if (world.stock.stone < stoneTarget) d = Decree::Quarry;
-    else if (world.stock.wood < 30) d = Decree::Lumber;
-    else if (hutCount < std::max(4, pop / 6) && world.stock.wood >= 6 && world.stock.stone >= 2)
-        d = Decree::Build;
+    // 信息共享：把会议圈（半径 9）内可见的资源点汇总给所有参与者。
+    // 只在开会时做一次 19×19 扫描，不进逐 tick 热路径；加成是运行态，不落盘。
+    int known = 0;
+    for (int yy = static_cast<int>(ay) - 9; yy <= static_cast<int>(ay) + 9; ++yy)
+        for (int xx = static_cast<int>(ax) - 9; xx <= static_cast<int>(ax) + 9; ++xx) {
+            if (!inWorld(xx, yy)) continue;
+            const int j = tileIdx(xx, yy);
+            if (world.res[j] != 0 && world.walkable(xx, yy)) ++known;
+        }
+    hash.forEachInRect(static_cast<int>(ax) - 9, static_cast<int>(ay) - 9,
+                       static_cast<int>(ax) + 9, static_cast<int>(ay) + 9, [&](int o) {
+        if (!ag.alive[o] || o >= static_cast<int>(sharedVis_.size())) return;
+        if (dist2({ag.x[o], ag.y[o]}, {ax, ay}) > 81.f) return;
+        sharedVis_[o] = std::max(sharedVis_[o], COUNCIL_SHARE_DURATION);
+    });
 
-    const int meetings = decree.meetings + 1;
-    decree.type = d;
-    decree.remain = DECREE_DURATION;
+    // 胜出议题按加权票，同票时取紧迫度更高者；须严格过半且不是「维持现状」
+    size_t winner = 0;
+    for (size_t k = 1; k < N; ++k)
+        if (votes[k] > votes[winner]
+            || (votes[k] == votes[winner] && u[k] > u[winner])) winner = k;
+    const int winnerVotes = votes[winner];
+    const bool passed = winner != static_cast<size_t>(Decree::None)
+        && winnerVotes > static_cast<int>(static_cast<float>(voters) * COUNCIL_VOTE_QUORUM);
+    const Decree d = passed ? static_cast<Decree>(winner) : Decree::None;
+    const int index = decree.meetings + 1;
+
+    CouncilRecord rec;
+    rec.time = time; rec.day = day; rec.index = index;
+    rec.decree = static_cast<int>(d);
+    rec.reason = static_cast<int>(reasonForDecree(d));
+    rec.participants = participants; rec.elders = elders;
+    rec.voters = voters; rec.winnerVotes = winnerVotes; rec.votes = votes;
+    rec.shared = known;
+    councilHistory.push_back(rec);
+    while (councilHistory.size() > COUNCIL_HISTORY_CAPACITY) councilHistory.pop_front();
+
+    ++decree.meetings;
     decree.participants = participants;
-    decree.meetings = meetings;
+    decree.elders = elders;
+    decree.voters = voters;
+    decree.winnerVotes = winnerVotes;
+    decree.votes = votes;
+    decree.shared = known;
+    decree.reason = reasonForDecree(d);
+    // 冷却对「未形成决议」的会议同样生效，避免反复空开刷日志
     councilCd_ = COUNCIL_COOLDOWN;
-    addLog(std::to_string(participants) + " 位居民商量后决定：" + decreeName(d)
-           + "（" + std::to_string(static_cast<int>(DECREE_DURATION)) + " 秒）");
+    if (passed) {
+        decree.type = d;
+        decree.remain = DECREE_DURATION;
+    }
+    addLog(std::to_string(participants) + " 位居民（长者 " + std::to_string(elders)
+           + "）议事 #" + std::to_string(index) + "："
+           + (passed ? "决定" + std::string(decreeName(d)) : "未形成多数意见")
+           + " · " + councilReasonName(decree.reason)
+           + " · 票 " + std::to_string(winnerVotes) + "/" + std::to_string(voters)
+           + " · 共享 " + std::to_string(known) + " 处资源");
+}
+
+// 生育：走向自己的小屋与伴侣会合，成功后在屋旁诞下 0 岁新生儿。
+// 所有门槛与 evaluateOne 的 Mate 评分同口径；成功前再校验一次，
+// 因为协程挂起期间世界可能已经变化（存粮、容量、伴侣生死）。
+Task Sim::behMate(int id) {
+    const int partner = hash.nearestOther(ag, id, 9.f);
+    const int hutTile = ag.hut[id];
+    if (partner < 0 || hutTile < 0) co_return;
+    // 走向伴侣当前所在格（与 behSocialize 同构）：有房仍是硬门槛，
+    // 但不强求双亲都待在屋里，避免 3 秒孕育后伴侣走远导致全员空转。
+    startWalk(id, tileIdx(static_cast<int>(ag.x[partner]), static_cast<int>(ag.y[partner])));
+    while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
+    if (ag.pathState[id] != 3) co_return;
+    co_yield MATE_TICKS;   // 3s 孕育
+    if (!ag.alive[id] || !ag.alive[partner]) co_return;
+    if (dist2({ag.x[id], ag.y[id]}, {ag.x[partner], ag.y[partner]}) > 81.f) co_return;
+    if (ag.birthCd[id] > 0.f || ag.birthCd[partner] > 0.f) co_return;
+
+    const int cid = colonyOf(id);
+    const int hx = static_cast<int>(ag.x[id]), hy = static_cast<int>(ag.y[id]);
+    // 单位面积容人限制的硬门槛：据点不超载 + 新生儿落点局部不超密
+    if (cachedColonyPop(cid) >= colonyCapacity(cid) || crowdOf(cid) > 0.f) co_return;
+    if (localCrowd(hx, hy) >= LOCAL_DENSITY_MAX) co_return;
+    if (stats.pop >= agentCap) co_return;
+    Stockpile& st = agentStock(id);
+    if (st.food < BIRTH_FOOD_COST || ag.hunger[id] > 60 || ag.thirst[id] > 60
+        || ag.health[id] < 45) co_return;
+    if (freeSlots_.empty() && ag.cap >= MAX_AGENTS) co_return;
+
+    ag.birthCd[id] = BIRTH_COOLDOWN;
+    ag.birthCd[partner] = BIRTH_COOLDOWN;
+    st.food -= BIRTH_FOOD_COST;
+
+    // 难产：确定性哈希，不消费全局 rng 流；母体走统一死亡路径并计入死因统计
+    const uint64_t roll = climateHash(world.seed ^ static_cast<uint64_t>(id),
+                                      static_cast<uint64_t>(animTick_), 77);
+    if (static_cast<float>(roll % 10000) / 10000.f < BIRTH_RISK) {
+        killAgent(id, "难产");
+        co_return;
+    }
+
+    // 找屋旁不超密的落点；纯哈希派生外观，不额外推移 rng 基线
+    Vec2 spot{hx + 0.5f, hy + 0.5f};
+    bool ok = false;
+    for (int t = 0; t < 12; ++t) {
+        const uint64_t h = climateHash(world.seed ^ static_cast<uint64_t>(id),
+                                       static_cast<uint64_t>(animTick_ * 13 + t), 91);
+        const int x = hx + static_cast<int>(h % 7) - 3;
+        const int y = hy + static_cast<int>((h >> 8) % 7) - 3;
+        if (!world.walkable(x, y) || world.building[tileIdx(x, y)] != 0) continue;
+        if (localCrowd(x, y) >= LOCAL_DENSITY_MAX) continue;
+        spot = {x + 0.5f, y + 0.5f}; ok = true; break;
+    }
+    if (!ok) co_return;   // 周围太挤：本次不生育，冷却已生效，避免空转
+
+    // spawnAgent 可能扩容 vector：之后一律用下标重新取数据
+    const int baby = spawnAgent(spot, 0.f, cid);
+    if (baby < 0) co_return;
+    ag.birthCd[baby] = FERTILE_AGE_MIN;
+    ++colonyPops_[cid];   // 同 tick 内后续生育立刻看到最新人口，不越过承载量
+    colonyCrowd_[cid] = std::min(CROWD_MAX_PRESSURE,
+        std::max(0.f, static_cast<float>(colonyPops_[cid]) / static_cast<float>(colonyCapacity(cid)) - 1.f));
+    ++stats.births;
+    ag.mood[id] += 12.f; ag.mood[partner] += 12.f;
+    ag.socialCd[id] = 25.f; ag.socialCd[partner] = 25.f;
+    addLog("居民 #" + std::to_string(id) + " 与 #" + std::to_string(partner) + " 诞下一名婴儿");
 }
 
 // ---------- 主 tick ----------
@@ -1121,20 +1644,24 @@ void Sim::guardState() {
         fix(ag.speed[i], 0.f, 1e4f, 1.f);
         fix(ag.mood[i], -1e4f, 1e6f, 0.f);
         fix(ag.socialCd[i], 0.f, 1e8f, 0.f);
+        fix(ag.birthCd[i], 0.f, 1e8f, 0.f);
         fix(ag.waitT[i], 0.f, 1e8f, 0.f);
         if (ag.beh[i] >= static_cast<uint8_t>(Beh::COUNT)) {
             ag.beh[i] = static_cast<uint8_t>(Beh::Idle); ++guardRepairs;
         }
     }
-    for (int* p : {&world.stock.food, &world.stock.wood, &world.stock.stone})
-        if (*p < 0) { *p = 0; ++guardRepairs; }
+    for (auto& c : world.colonies)
+        for (int* p : {&c.stock.food, &c.stock.wood, &c.stock.stone})
+            if (*p < 0) { *p = 0; ++guardRepairs; }
 }
 
 void Sim::sampleHistory() {
     HistorySample s;
     s.time = time; s.day = day;
     s.pop = stats.pop; s.elders = stats.elders; s.huts = hutCount;
-    s.food = world.stock.food; s.wood = world.stock.wood; s.stone = world.stock.stone;
+    // 统计图口径：当前聚焦据点的库存（分据点后不再有「全局」库存）
+    const Stockpile& st = colonyStock(world.activeColony);
+    s.food = st.food; s.wood = st.wood; s.stone = st.stone;
     s.happy = stats.avgHappy;
     s.deaths = stats.deaths; s.meetings = decree.meetings;
     s.decree = static_cast<int>(decree.type);
@@ -1202,9 +1729,18 @@ void Sim::tick() {
     if (decree.remain > 0.f) {
         decree.remain -= dt;
         if (decree.remain <= 0.f) {
-            const int meetings = decree.meetings;
+            // 累计次数与最近一次会议票型属诊断信息，跨决议保留；
+            // 生效决议本身（type/remain/participants/adherence）清零。
+            const int meetings = decree.meetings, voters = decree.voters;
+            const int winnerVotes = decree.winnerVotes, elders = decree.elders;
+            const int shared = decree.shared;
+            const CouncilReason reason = decree.reason;
+            const auto votes = decree.votes;
             decree = DecreeState{};
-            decree.meetings = meetings;   // 累计议事次数跨决议保留
+            decree.meetings = meetings;
+            decree.voters = voters; decree.winnerVotes = winnerVotes;
+            decree.elders = elders; decree.reason = reason; decree.votes = votes;
+            decree.shared = shared;
         }
     }
 
@@ -1215,35 +1751,19 @@ void Sim::tick() {
     moveAgents(dt);
     resumeTasks(dt);
     evaluateAgents(dt);
+    decree.adherence = decreeAdherence();   // 决议是否真正落地：可观测，不参与模拟
     guardState();          // 再兜住本 tick 计算产生的异常值
 
     // 存粮缓慢损耗：给「食物充裕」一个自然上界，避免产出—库存正反馈
     decayAcc_ += dt;
     if (decayAcc_ >= 6.f) {
         decayAcc_ = 0;
-        world.stock.food = std::max(0, world.stock.food - std::max(1, world.stock.food / 60));
+        for (auto& c : world.colonies)
+            c.stock.food = std::max(0, c.stock.food - std::max(1, c.stock.food / 60));
     }
 
-    // 出生：食物充足且整体幸福时人口增长
-    birthAcc_ += dt;
-    if (birthAcc_ >= 12.f) {
-        birthAcc_ = 0;
-        int pop = 0; float hs = 0;
-        for (int i = 0; i < ag.cap; ++i) if (ag.alive[i]) { ++pop; hs += ag.happiness[i]; }
-        if (pop < agentCap && world.stock.food >= 10 && pop > 0 && hs / pop > 45.f) {
-            const int cx = static_cast<int>(world.camp.x), cy = static_cast<int>(world.camp.y);
-            for (int t = 0; t < 12; ++t) {
-                const int x = cx + rng.irange(-4, 4), y = cy + rng.irange(-4, 4);
-                if (world.walkable(x, y) && world.building[tileIdx(x, y)] == 0) {
-                    spawnAgent({x + 0.5f, y + 0.5f});
-                    world.stock.food -= 3;
-                    ++stats.births;
-                    addLog("一位新居民加入营地");
-                    break;
-                }
-            }
-        }
-    }
+    // 出生不再由全局计时器凭空刷人：完全交给 Beh::Mate 行为协程，
+    // 受住房、存粮、双方冷却、承载量与局部密度的共同约束。
 
     // 统计
     stats.behCounts.fill(0);
@@ -1272,8 +1792,9 @@ constexpr size_t AGNT_REC = 9 * sizeof(float) + 4 + 2 + 2 + 1; // 45（含 age�
 
 // 第三段（可选）：全局大陆上的殖民地注册表。旧档没有这一段，载入时按主殖民地保底。
 constexpr uint32_t COLO_MAGIC = 0x434C4E59;   // "CLNY"
-constexpr uint32_t COLO_VERSION = 1;
-constexpr size_t COLO_REC = 4 * 6 + COLONY_NAME_LEN;   // 48（id/x/y/day/time/tint + name）
+constexpr uint32_t COLO_VERSION = 2;   // v2：每条记录追加 12B 该据点独立库存
+constexpr size_t COLO_REC_V1 = 4 * 6 + COLONY_NAME_LEN;              // 48
+constexpr size_t COLO_REC = COLO_REC_V1 + sizeof(Stockpile);          // 60
 struct ColoSegment {
     std::vector<uint8_t> bytes;
 };
@@ -1293,6 +1814,7 @@ ColoSegment makeColonySegment(const World& w, const std::vector<uint8_t>& agColo
         const uint32_t tint = c.tint;
         put(&id, 4); put(&x, 4); put(&y, 4); put(&day, 4); put(&ft, 4); put(&tint, 4);
         put(c.name, COLONY_NAME_LEN);
+        put(&c.stock, sizeof(Stockpile));
     }
     const int32_t n = nAg;
     put(&n, 4);
@@ -1303,9 +1825,40 @@ ColoSegment makeColonySegment(const World& w, const std::vector<uint8_t>& agColo
     put(&sum, 4);
     return seg;
 }
+
+// 第四段（可选）：每居民的个体 context。旧档无此段 → 人格按种子派生、记忆为空。
+// 固定 28B 紧凑记录，逐字段写入不依赖结构体 padding，跨平台稳定。
+struct CtxSegment { std::vector<uint8_t> bytes; };
+CtxSegment makeContextSegment(const std::vector<AgentContext>& ctx, int n) {
+    CtxSegment seg;
+    auto& buf = seg.bytes;
+    auto put = [&](const void* p, size_t k) {
+        const auto* q = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), q, q + k);
+    };
+    const uint32_t magic = AGCTX_MAGIC, ver = AGCTX_VERSION;
+    const int32_t count = n;
+    put(&magic, 4); put(&ver, 4); put(&count, 4);
+    const uint8_t zero[3]{};
+    for (int i = 0; i < n; ++i) {
+        const AgentContext& c = (i < static_cast<int>(ctx.size())) ? ctx[i] : AgentContext{};
+        const uint8_t traits[4] = {c.caution, c.sociability, c.attachment, c.industry};
+        put(traits, 4);
+        put(&c.lastBeh, 1); put(&c.successStreak, 1); put(&c.failStreak, 1);
+        put(&c.lastGoal, 2); put(&c.goalAvoid, 4); put(&c.known, 4);
+        put(&c.outcome, 4); put(&c.experience, 4);
+        put(zero, 3);   // 保留 / 对齐
+    }
+    const uint32_t sum = crc32(buf.data(), buf.size());
+    put(&sum, 4);
+    return seg;
+}
 }
 
 bool Sim::save(const char* path) {
+    // 世界段里的 stock 只是旧版兼容镜像：写盘前同步为当前聚焦据点的库存，
+    // 真正的分据点库存写在 COLO v2 段。
+    world.stock = colonyStock(world.activeColony);
     FILE* f = std::fopen(path, "wb");
     if (!f) return false;
     bool ok = world.saveTo(f, time, day);
@@ -1336,6 +1889,10 @@ bool Sim::save(const char* path) {
     }
     if (ok) {
         const ColoSegment seg = makeColonySegment(world, agColony, ag.cap);
+        ok = std::fwrite(seg.bytes.data(), 1, seg.bytes.size(), f) == seg.bytes.size();
+    }
+    if (ok) {
+        const CtxSegment seg = makeContextSegment(ctx_, ag.cap);
         ok = std::fwrite(seg.bytes.data(), 1, seg.bytes.size(), f) == seg.bytes.size();
     }
     std::fclose(f);
@@ -1398,20 +1955,25 @@ bool Sim::load(const char* path) {
     std::vector<uint8_t> own;
     int coloActive = 0;
     Vec2 coloCamp{};
+    std::vector<AgentContext> ctxList;
     const size_t baseLen = WORLD_LEN + body + 4;
     const size_t remain = file.size() - baseLen;
+    constexpr size_t MAX_SEGMENTS = 16 + static_cast<size_t>(MAX_COLONIES) * COLO_REC
+        + 4 + MAX_AGENTS + 4                       // COLO v2 段上界
+        + 12 + static_cast<size_t>(MAX_AGENTS) * AGCTX_REC + 4;  // CTX 段上界
     if (remain > 0) {
         const uint8_t* q = file.data() + baseLen;
         constexpr size_t fixed = 20;   // 段头(magic/ver/count/active) + nOwn 最少占位
         uint32_t magic = 0, ver = 0;
         int32_t count = 0, active = 0;
-        if (remain < fixed + 4 || remain > 16 + static_cast<size_t>(MAX_COLONIES) * COLO_REC + 4 + MAX_AGENTS + 4)
-            return false;
+        if (remain < fixed + 4 || remain > MAX_SEGMENTS) return false;
         std::memcpy(&magic, q, 4); std::memcpy(&ver, q + 4, 4);
         std::memcpy(&count, q + 8, 4); std::memcpy(&active, q + 12, 4);
-        if (magic != COLO_MAGIC || ver != COLO_VERSION || count < 1 || count > MAX_COLONIES
+        if (magic != COLO_MAGIC || (ver != 1 && ver != COLO_VERSION)
+            || count < 1 || count > MAX_COLONIES
             || active < 0 || active >= MAX_COLONIES) return false;
-        const size_t recEnd = 16 + static_cast<size_t>(count) * COLO_REC;
+        const size_t recSize = (ver == 1) ? COLO_REC_V1 : COLO_REC;
+        const size_t recEnd = 16 + static_cast<size_t>(count) * recSize;
         if (remain < recEnd + 4 + 4) return false;
         int32_t nOwn = 0;
         std::memcpy(&nOwn, q + recEnd, 4);
@@ -1419,15 +1981,19 @@ bool Sim::load(const char* path) {
         uint32_t cs = 0;
         std::memcpy(&cs, q + recEnd + 4 + nOwn, 4);
         if (cs != crc32(q, recEnd + 4 + nOwn)) return false;
+        // 存档不变量：id 必须唯一且落在 [0,count)，因为居民归属 agColony 存的是 id，
+        // 且 own 段按 "< count" 校验。旧实现只查 id < MAX_COLONIES，重复/稀疏 id
+        // 可造出合法 CRC 的档，让 colony(id) 与 colonyPop 指向错误据点。
+        std::array<bool, MAX_COLONIES> seenId{};
         for (int k = 0; k < count; ++k) {
-            const uint8_t* r = q + 16 + static_cast<size_t>(k) * COLO_REC;
+            const uint8_t* r = q + 16 + static_cast<size_t>(k) * recSize;
             Colony c;
             std::memcpy(&c.id, r, 4);
             std::memcpy(&c.center.x, r + 4, 4); std::memcpy(&c.center.y, r + 8, 4);
             std::memcpy(&c.foundedDay, r + 12, 4); std::memcpy(&c.foundedTime, r + 16, 4);
             std::memcpy(&c.tint, r + 20, 4);
             std::memcpy(c.name, r + 24, COLONY_NAME_LEN);
-            if (c.id < 0 || c.id >= MAX_COLONIES || !std::isfinite(c.center.x)
+            if (c.id < 0 || c.id >= count || seenId[c.id] || !std::isfinite(c.center.x)
                 || !std::isfinite(c.center.y) || c.center.x < 0 || c.center.y < 0
                 || c.center.x >= WORLD_W || c.center.y >= WORLD_H
                 || !std::isfinite(c.foundedTime)) return false;
@@ -1439,6 +2005,11 @@ bool Sim::load(const char* path) {
                 if (ch < 0x20 || ch == '"' || ch == '\\') return false;
             }
             if (!nameOk) c.name[COLONY_NAME_LEN - 1] = 0;
+            if (ver == COLO_VERSION) {
+                std::memcpy(&c.stock, r + COLO_REC_V1, sizeof(Stockpile));
+                if (c.stock.food < 0 || c.stock.wood < 0 || c.stock.stone < 0) return false;
+            }
+            seenId[c.id] = true;
             coloList.push_back(c);
         }
         own.assign(q + recEnd + 4, q + recEnd + 4 + nOwn);
@@ -1446,10 +2017,58 @@ bool Sim::load(const char* path) {
         bool hasActive = false;
         for (const auto& c : coloList) if (c.id == active) { coloCamp = c.center; hasActive = true; break; }
         if (!hasActive) return false;
+        // v1 旧档没有分据点库存：世界段里的全局库存回填给当时的聚焦据点，
+        // 其余据点从默认起步库存开始，不丢粮也不凭空翻倍。
+        if (ver == 1) {
+            for (auto& c : coloList)
+                if (c.id == active) { c.stock = tmpWorld.stock; break; }
+        }
         coloActive = active;
+
+        // 3.6) 可选个体 context 段（旧档无此段 → 按种子派生人格、记忆清零）
+        const size_t coloLen = recEnd + 4 + static_cast<size_t>(nOwn) + 4;
+        const size_t ctxOff = baseLen + coloLen;
+        if (file.size() > ctxOff) {
+            const size_t ctxRemain = file.size() - ctxOff;
+            const size_t want = 12 + static_cast<size_t>(n) * AGCTX_REC + 4;
+            if (ctxRemain != want) return false;
+            const uint8_t* z = file.data() + ctxOff;
+            uint32_t magic = 0, ver = 0; int32_t count = 0;
+            std::memcpy(&magic, z, 4); std::memcpy(&ver, z + 4, 4);
+            std::memcpy(&count, z + 8, 4);
+            if (magic != AGCTX_MAGIC || ver != AGCTX_VERSION || count != n) return false;
+            const size_t bodyLen = 12 + static_cast<size_t>(n) * AGCTX_REC;
+            uint32_t cs = 0;
+            std::memcpy(&cs, z + bodyLen, 4);
+            if (cs != crc32(z, bodyLen)) return false;
+            ctxList.resize(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const uint8_t* r = z + 12 + static_cast<size_t>(i) * AGCTX_REC;
+                AgentContext& c = ctxList[i];
+                c.caution = r[0]; c.sociability = r[1];
+                c.attachment = r[2]; c.industry = r[3];
+                c.lastBeh = r[4]; c.successStreak = r[5]; c.failStreak = r[6];
+                std::memcpy(&c.lastGoal, r + 7, 2);
+                std::memcpy(&c.goalAvoid, r + 9, 4);
+                std::memcpy(&c.known, r + 13, 4);
+                std::memcpy(&c.outcome, r + 17, 4);
+                std::memcpy(&c.experience, r + 21, 4);
+                if (r[25] || r[26] || r[27]) return false;   // 保留字节必须为 0
+                // CRC 合法也要挡住坏字段，避免载入后污染模拟
+                if (c.lastBeh >= static_cast<uint8_t>(Beh::COUNT)
+                    || c.successStreak > 15 || c.failStreak > 15
+                    || (c.lastGoal != 0xFFFFu && c.lastGoal >= WORLD_W * WORLD_H)
+                    || !std::isfinite(c.goalAvoid) || c.goalAvoid < 0.f
+                    || c.goalAvoid > CTX_GOAL_AVOID
+                    || !std::isfinite(c.known) || c.known < 0.f || c.known > 1.f
+                    || !std::isfinite(c.outcome) || c.outcome < -1.f || c.outcome > 1.f)
+                    return false;
+            }
+        }
     }
 
     // 4) 校验全部通过 → 一次性提交
+    const bool hadColoSegment = !coloList.empty();
     world = std::move(tmpWorld);
     if (!coloList.empty()) {
         world.colonies = std::move(coloList);
@@ -1457,6 +2076,12 @@ bool Sim::load(const char* path) {
         world.camp = coloCamp;
         world.terrain.colonyCount = static_cast<uint32_t>(world.colonyCount());
     }
+    if (!hadColoSegment) {
+        // 无 COLO 段的旧档：ensureMainColony() 建的主殖民地继承世界段的全局库存
+        if (Colony* main = world.colony(0)) main->stock = world.stock;
+    }
+    world.rebuildColonyIndex();   // 提交后的 colonies 覆盖过 World::loadFromBytes 的索引
+    world.reachDirty = true;      // 载入后连通掩码按新地形重建
     agColony = std::move(own);
     if (static_cast<int>(agColony.size()) != n) agColony.assign(static_cast<size_t>(n), 0);
     ag.resize(0);
@@ -1476,7 +2101,17 @@ bool Sim::load(const char* path) {
     }
     rng.setState(rs);            // 恢复随机流，同种子后续演化不再分叉
     rebuildFreeSlots();
-    councilCd_ = 0; decree = DecreeState{};   // 议事状态属运行态，快照式载入后重新开会
+    // 议事状态与会议纪要属运行态，不写入存档；载入后重新开会
+    councilCd_ = 0; decree = DecreeState{}; councilHistory.clear();
+    sharedVis_.assign(static_cast<size_t>(ag.cap), 0.f);
+    localCrowd_.assign(static_cast<size_t>(ag.cap), 0.f);
+    colonyPops_.fill(0); colonyHuts_.fill(0); colonyCaps_.fill(0); colonyCrowd_.fill(0.f);
+    // 个体 context：有 CTX 段则完整恢复人格与记忆；旧档按种子派生人格、记忆清零
+    if (!ctxList.empty()) ctx_ = std::move(ctxList);
+    else {
+        ctx_.assign(static_cast<size_t>(n), AgentContext{});
+        for (int i = 0; i < n; ++i) ctx_[i] = deriveContext(ag.look[i], world.seed);
+    }
     history.clear(); historyHead = 0; sampleAcc_ = 0;
     time = t; day = d;
     caravans.clear(); tradeDeals = 0; caravanAcc_ = 0;

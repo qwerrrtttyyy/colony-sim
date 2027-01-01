@@ -82,8 +82,8 @@ let threw = null;
 try { r.render(f0); } catch (e) { threw = e; }
 check('Canvas 渲染合成帧无异常', threw === null);
 if (threw) console.error(threw);
-check('渲染确实产生绘制调用', ctx.calls.fillRect > 100 && ctx.calls.fill > 100
-  && ctx.calls.putImageData === 1);
+check('渲染确实产生绘制调用且不含 UI 位图', ctx.calls.fillRect > 100 && ctx.calls.fill > 100
+  && ctx.calls.putImageData === 0);
 console.log(`      [fillRect=${ctx.calls.fillRect} fill=${ctx.calls.fill} fillText=${ctx.calls.fillText}]`);
 
 // ---------- 4) 命令上行生效 ----------
@@ -169,6 +169,10 @@ const idx = await fetch(BASE + '/');
 check('后端托管浏览器页面', idx.status === 200 && (await idx.text()).includes('app.js'));
 const js = await fetch(BASE + '/frame-source.js');
 check('后端托管 ES module', js.status === 200 && (await js.text()).includes('RemoteFrameSource'));
+const css = await fetch(BASE + '/ui.css');
+check('后端托管样式表且 MIME 正确', css.status === 200
+  && css.headers.get('content-type').includes('text/css')
+  && (await css.text()).includes('.topbar'));
 const evil = await fetch(BASE + '/../Makefile');
 check('路径穿越被拒', evil.status === 404);
 const h2 = (await get('/api/health')).json;
@@ -190,6 +194,17 @@ check('版本接口与帧协议一致', api['/api/version'].json.protocol === 'c
 const cfg = api['/api/config'].json;
 check('配置接口暴露世界与采样常量',
   cfg.world.w === 256 && cfg.history.capacity >= 60 && cfg.council.decreeDuration > 0);
+check('配置接口暴露议事投票常量', cfg.council.minParticipants >= 2
+  && cfg.council.elderVoteWeight >= 2 && cfg.council.voteQuorum > 0
+  && cfg.council.voteQuorum <= 1 && cfg.council.historyCapacity > 0
+  && cfg.council.boostMul > 1 && cfg.council.searchBonus > 0);
+check('配置接口暴露个体视野常量', cfg.vision.base >= cfg.vision.min
+  && cfg.vision.max >= cfg.vision.base && cfg.vision.shareBonus > 0
+  && cfg.vision.shareDuration > 0);
+check('配置接口暴露个体 context 常量', cfg.context.knownDecay > 0
+  && cfg.context.outcomeDecay > 0 && cfg.context.goalAvoid > 0
+  && cfg.context.traitEffect > 0 && cfg.context.memoryEffect > 0
+  && cfg.context.recordSize === 28);
 const cmds = api['/api/commands'].json;
 check('命令枚举接口完整', cmds.count >= 20
   && cmds.commands.some(c => c.name === 'viewport') && cmds.commands.every(c => 'networkAllowed' in c));
@@ -199,14 +214,47 @@ check('状态接口含时间天数与昼夜阶段', st.day >= 1
   && st.elapsedDays >= 0 && typeof st.behaviors === 'object');
 check('状态接口含人口/库存/议事', st.pop > 0 && st.huts >= 0
   && 'deathsAge' in st && 'meetings' in st);
+check('状态接口含承载量与四类新死因', Number.isInteger(st.carrying) && st.carrying > 0
+  && typeof st.crowd === 'number' && st.crowd >= 0
+  && ['deathsDisease','deathsCold','deathsExhaustion','deathsBirth']
+       .every(k => Number.isInteger(st[k]) && st[k] >= 0));
+check('状态接口行为分布含生育', '生育' in st.behaviors);
+check('状态接口含决议遵守度与理由', typeof st.decreeAdherence === 'number'
+  && st.decreeAdherence >= 0 && st.decreeAdherence <= 100
+  && typeof st.decreeReason === 'string'
+  && Number.isInteger(st.decreeVoters) && Number.isInteger(st.decreeWinnerVotes));
 const stats = api['/api/stats'].json;
 check('统计接口含历史与修复计数', stats.historyCapacity >= 60
   && stats.repairs === 0 && stats.tickMs >= 0);
 const diag = api['/api/diagnostics'].json;
 check('诊断接口健康且与状态吻合', diag.healthy === true && diag.pop === st.pop
   && diag.repairs === 0 && diag.animPhase >= 0);
+check('诊断接口含会议纪要与遵守度', Number.isInteger(diag.councilRecords)
+  && diag.councilRecords >= 0 && typeof diag.decreeAdherence === 'number');
+check('诊断接口含平均视野与议事共享数', typeof diag.avgVision === 'number'
+  && diag.avgVision > 0 && Number.isInteger(diag.councilShared));
+check('诊断接口含承载量与新死因分布', diag.carrying === st.carrying
+  && diag.crowd === st.crowd && diag.deathsDisease === st.deathsDisease
+  && diag.deathsBirth === st.deathsBirth);
+check('诊断接口聚合个体 context', typeof diag.avgKnown === 'number'
+  && diag.avgKnown >= 0 && diag.avgKnown <= 1
+  && typeof diag.avgExperience === 'number' && diag.avgExperience >= 0
+  && Number.isInteger(diag.ctxRecords) && diag.ctxRecords > 0);
+const dec = api['/api/decree'].json;
 check('决议接口字段齐备', ['type','name','remain','participants','meetings','cooldown']
-  .every(k => k in api['/api/decree'].json));
+  .every(k => k in dec));
+check('决议接口含议事共享资源数', Number.isInteger(dec.shared) && dec.shared >= 0);
+check('决议接口含票型/理由/遵守度', Array.isArray(dec.votes)
+  && dec.votes.length === 6 && typeof dec.reason === 'string'
+  && typeof dec.adherence === 'number' && Number.isInteger(dec.elders)
+  && Number.isInteger(dec.voters) && Number.isInteger(dec.winnerVotes));
+check('会议纪要票型守恒且须过半', dec.history && Array.isArray(dec.history.records)
+  && dec.history.capacity > 0 && dec.history.records.length <= dec.history.capacity
+  && dec.history.records.every(r =>
+       r.votes.reduce((a, b) => a + b, 0) === r.voters
+       && Math.max(...r.votes) === r.winnerVotes
+       && r.voters >= r.participants && r.elders <= r.participants
+       && (r.decree === 0 || r.winnerVotes * 2 > r.voters)));
 const lg = api['/api/log'].json;
 check('日志接口支持 limit 且为字符串数组', Array.isArray(lg.log) && lg.log.every(x => typeof x === 'string'));
 const hist = api['/api/history'].json;
@@ -214,10 +262,23 @@ check('历史接口返回时序样本', hist.count >= 0 && Array.isArray(hist.sa
   && hist.samples.every(s => s.length === 16 && s[15].length >= 14)
   && hist.interval > 0);
 const ags = api['/api/agents'].json;
+check('诊断聚合的 context 记录数与人口容量一致', diag.ctxRecords === ags.cap);
 check('居民列表接口分页可用', ags.cap > 0 && ags.agents.length > 0
   && ags.agents.every(a => 'ageDays' in a && 'model' in a && 'behName' in a));
 const one = await get(`/api/agents/${ags.offset}`);
 check('居民详情接口与列表一致', one.status === 200 && one.json.id === ags.offset);
+check('居民详情含个体 context（人格+记忆）', one.json.context
+  && ['caution','sociability','attachment','industry'].every(k =>
+       Number.isInteger(one.json.context.traits[k]) && one.json.context.traits[k] >= 0
+       && one.json.context.traits[k] <= 255)
+  && Number.isInteger(one.json.context.experience)
+  && typeof one.json.context.known === 'number'
+  && typeof one.json.context.outcome === 'number'
+  && Number.isInteger(one.json.context.successStreak)
+  && Number.isInteger(one.json.context.failStreak));
+check('居民详情含个体视野与据点归属', Number.isInteger(one.json.vision)
+  && one.json.vision >= cfg.vision.min && one.json.vision <= cfg.vision.max
+  && typeof one.json.sharedVision === 'number' && Number.isInteger(one.json.colony));
 check('居民详情越界返回 404', (await get('/api/agents/999999')).status === 404);
 const snap = api['/api/snapshot'].json;
 check('快照接口为完整离线帧格式', snap.meta && snap.view && snap.tiles
@@ -242,20 +303,39 @@ check('地形画像含复杂地形统计', terr.json.genVersion === 2
   && typeof terr.json.biomes === 'object' && Object.keys(terr.json.biomes).length === 8);
 check('地形画像含大陆与据点参数', terr.json.connectedLand > 1000
   && terr.json.colonyRadius === 22 && terr.json.colonyMinGap === 56);
+check('地形画像含承载量与生育参数', terr.json.areaPerPerson > 0
+  && terr.json.hutCapacityBonus === 4 && terr.json.localDensityMax === 6
+  && terr.json.birthCooldown > 0 && terr.json.birthFoodCost > 0);
 const cols = await get('/api/colonies');
 check('殖民地清单接口结构完整', cols.status === 200 && cols.json.count >= 1
   && Array.isArray(cols.json.list) && cols.json.list.length === cols.json.count
   && cols.json.active >= 0 && cols.json.max >= cols.json.count);
+check('清单含各据点独立库存', cols.json.list.every(c =>
+  Number.isInteger(c.food) && Number.isInteger(c.wood) && Number.isInteger(c.stone)));
+check('状态接口标明库存为聚焦据点口径', Number.isInteger(st.stockColony)
+  && st.stockColony === cols.json.active
+  && st.food === cols.json.list.find(c => c.id === cols.json.active).food);
 const c0 = await get(`/api/colonies/${cols.json.list[0].id}`);
 check('殖民地详情接口含据点资源', c0.status === 200 && c0.json.id === cols.json.list[0].id
   && c0.json.pop > 0 && 'trees' in c0.json && 'berries' in c0.json
   && 'stones' in c0.json && 'huts' in c0.json && 'active' in c0.json);
+check('殖民地详情含该据点库存', Number.isInteger(c0.json.food)
+  && Number.isInteger(c0.json.wood) && Number.isInteger(c0.json.stone)
+  && c0.json.food === cols.json.list[0].food);
 check('殖民地详情越界返回 404', (await get('/api/colonies/999')).status === 404);
 const badSite = await post('/api/colonies', { x: -1, y: -1 });
 check('非法建城点被拒（400）', badSite.status === 400 && badSite.json.ok === false);
 const nearSite = await post('/api/colonies', { x: cols.json.list[0].x + 2, y: cols.json.list[0].y + 2 });
 check('过近建城点被拒且未新增据点', nearSite.status === 400
   && (await get('/api/colonies')).json.count === cols.json.count);
+// 输入边界：超大数值若直接 static_cast<int>(double) 是 UB，且必须在校验前挡住
+await sleep(600);   // 建城接口 500ms 冷却，避免把 429 当成校验拒绝
+const hugeSite = await post('/api/colonies', { x: 1e30, y: 1e30 });
+check('超大数值建城点被拒且不新增据点', hugeSite.status === 400
+  && (await get('/api/colonies')).json.count === cols.json.count);
+check('超大数值据点 id 不崩溃', (await get('/api/colonies/99999999999999999999')).status === 404);
+check('超大数值 limit 被钳制', (await get('/api/log?limit=99999999999999999999')).status === 200);
+check('恶意数值后服务端仍健康', (await get('/api/health')).json.ok === true);
 const climate = await get('/api/climate');
 check('气候接口返回 200 且字段齐备', climate.status === 200
   && typeof climate.json.seasonName === 'string' && typeof climate.json.weatherName === 'string'
@@ -265,6 +345,11 @@ check('季节与天气枚举合法', climate.json.season >= 0 && climate.json.se
   && climate.json.weather >= 0 && climate.json.weather <= 4);
 check('帧携带殖民地清单与焦点字段',
   f0.meta && f0.meta.activeColony !== undefined && f0.meta.colonyCount >= 1);
+check('帧 meta 携带平均视野', typeof f0.meta.avgVision === 'number'
+  && f0.meta.avgVision > 0 && f0.meta.avgVision <= cfg.vision.max);
+check('帧 meta 聚合个体 context（复用已有通道）', typeof f0.meta.avgKnown === 'number'
+  && f0.meta.avgKnown >= 0 && f0.meta.avgKnown <= 1
+  && typeof f0.meta.avgExperience === 'number' && f0.meta.avgExperience >= 0);
 console.log(`      [大陆 ${terr.json.connectedLand} 连通格 · 河流 ${terr.json.riverTiles} · 殖民地 ${cols.json.count}]`);
 
 // ---------- 10) 第五轮：动画调度与统计图绘制 ----------

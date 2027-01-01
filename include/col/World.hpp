@@ -25,8 +25,9 @@ public:
     void rebuild(std::span<const uint8_t> res);
     void remove(int tile, Res type);
     void add(int tile, Res type);
-    // 从 (tx,ty) 向外螺旋找最近的该类资源；maxRing 限制搜索半径（格）
-    [[nodiscard]] int nearest(int tx, int ty, Res type, int maxRing = 12) const;
+    // 从 (tx,ty) 向外螺旋找最近的该类资源；maxRing 是 16×16 桶的环数。
+    // maxTileR >= 0 时额外施加 tile 级切比雪夫硬半径（个体视野）。
+    [[nodiscard]] int nearest(int tx, int ty, Res type, int maxRing = 12, int maxTileR = -1) const;
     // 收集某矩形范围内的资源 tile（渲染用）
     void collectRect(int x0, int y0, int x1, int y1, Res type, std::vector<int>& out) const;
     // 一次桶遍历同时收集三类资源，避免渲染层分三次重复扫描相同格子
@@ -80,6 +81,7 @@ struct Colony {
     float foundedTime = 0;
     uint32_t tint = 0;                      // 旗帜颜色（小地图标记用）
     char name[COLONY_NAME_LEN]{};           // 固定长度，存档/JSON 都好处理
+    Stockpile stock;                        // 该据点独立库存（唯一真相）
 };
 
 class World {
@@ -91,6 +93,8 @@ public:
     std::vector<uint8_t> berryRipe;  // 浆果成熟度 0..1（采摘后归零，随时间恢复）
     std::vector<uint8_t> building;   // Building
     std::vector<int16_t> hutOwner;   // 小屋主人 agent id（-1 无）
+    // 存档兼容镜像：仅 World::saveTo/loadFromBytes 使用，写盘时同步为
+    // activeColony 库存，供旧版程序读取。模拟真相在 Colony::stock，勿直接读写。
     Stockpile stock;
     Vec2 camp{128, 128};             // 营地中心（tile 坐标）
     ResGrid grid;
@@ -112,13 +116,22 @@ public:
     std::vector<Colony> colonies;            // 至少含一个主殖民地（id 0）
     int activeColony = 0;                   // 当前聚焦的殖民地 id
 
+    // 与当前营地同块连通的陆掩码（生成期由最大连通域直接给出，载入/建屋后懒重建）。
+    // 建据点与定居者落点都只读它，避免每次命令做全图 BFS。
+    std::vector<uint8_t> reach;
+    bool reachDirty = true;
+    void ensureReach();
+
+    // id → colonies 下标的 O(1) 索引；colonies 变化后须 rebuildColonyIndex()
+    void rebuildColonyIndex();
+
     [[nodiscard]] const Colony* colony(int id) const {
-        for (const auto& c : colonies) if (c.id == id) return &c;
-        return nullptr;
+        const int k = (id >= 0 && id < MAX_COLONIES) ? colonyIndex_[id] : -1;
+        return (k >= 0 && k < static_cast<int>(colonies.size())) ? &colonies[k] : nullptr;
     }
     [[nodiscard]] Colony* colony(int id) {
-        for (auto& c : colonies) if (c.id == id) return &c;
-        return nullptr;
+        const int k = (id >= 0 && id < MAX_COLONIES) ? colonyIndex_[id] : -1;
+        return (k >= 0 && k < static_cast<int>(colonies.size())) ? &colonies[k] : nullptr;
     }
     [[nodiscard]] int colonyCount() const { return static_cast<int>(colonies.size()); }
     [[nodiscard]] std::string colonyName(int id) const {
@@ -183,6 +196,9 @@ public:
     void ensureMainColony();   // 旧档 / 载入后保证至少有一个主殖民地
 
 private:
+    std::array<int, MAX_COLONIES> colonyIndex_ = [] {
+        std::array<int, MAX_COLONIES> a{}; a.fill(-1); return a;
+    }();
     void findCamp(const std::vector<uint8_t>* reachMask = nullptr);
 };
 

@@ -76,6 +76,26 @@ double jsonNum(const std::string& s, const char* key, double def = 0) {
     const double v = std::strtod(s.c_str() + q, &end);
     return end == s.c_str() + q ? def : v;
 }
+// JSON 数值 → int / uint64：先挡 NaN/Inf/越界再转换。
+// static_cast<int>(double) 对超出 int 范围的值是未定义行为，而 WS/HTTP 的
+// 数值字段完全来自客户端；validateCommand 只能在转换之后检查，来不及兜底。
+int jsonInt(const std::string& s, const char* key, int def = 0) {
+    const double v = jsonNum(s, key, static_cast<double>(def));
+    if (!std::isfinite(v) || v < -100000.0 || v > 100000.0) return def;
+    return static_cast<int>(v);
+}
+uint64_t jsonUint(const std::string& s, const char* key) {
+    const double v = jsonNum(s, key, 0);
+    if (!std::isfinite(v) || v < 0.0 || v > 1.8e19) return 0;
+    return static_cast<uint64_t>(v);
+}
+// 路径/查询串的整数：strtol 有定义行为，越界统一当无效 id
+int pathInt(const char* p) {
+    char* end = nullptr;
+    const long v = std::strtol(p, &end, 10);
+    if (v < -100000 || v > 100000) return -1;
+    return static_cast<int>(v);
+}
 std::string qval(const std::string& q, const char* key) {
     const std::string pat = std::string(key) + "=";
     size_t p = q.find(pat);
@@ -146,6 +166,24 @@ std::string agentJson(const Sim& sim, int id) {
     kv(o, "fatigue", sim.ag.fatigue[id]); kv(o, "health", sim.ag.health[id]);
     kv(o, "happiness", sim.ag.happiness[id]);
     kv(o, "hut", sim.ag.hut[id]);
+    kv(o, "colony", sim.colonyOf(id));
+    kv(o, "vision", sim.visionRadius(id));
+    kv(o, "sharedVision", sim.sharedVision(id));
+    const AgentContext& c = sim.agentContext(id);
+    o += ",\"context\":{\"traits\":{";
+    const char* traitKeys[4] = {"caution", "sociability", "attachment", "industry"};
+    for (int k = 0; k < 4; ++k) {
+        if (k) o += ',';
+        o += "\"" + std::string(traitKeys[k]) + "\":" + std::to_string(sim.contextTrait(id, k));
+    }
+    o += "},\"lastBeh\":" + std::to_string(c.lastBeh)
+       + ",\"lastBehName\":" + std::string("\"") + behName(static_cast<Beh>(c.lastBeh)) + "\""
+       + ",\"successStreak\":" + std::to_string(c.successStreak)
+       + ",\"failStreak\":" + std::to_string(c.failStreak)
+       + ",\"goalAvoid\":" + std::to_string(c.goalAvoid)
+       + ",\"known\":" + std::to_string(c.known)
+       + ",\"outcome\":" + std::to_string(c.outcome)
+       + ",\"experience\":" + std::to_string(c.experience) + "}";
     return o + "}";
 }
 
@@ -187,8 +225,10 @@ public:
                const std::string& adminToken, int fps = 30, bool allowLan = false) {
         webRoot_ = webRoot;
         adminToken_ = adminToken;
-        const int clamped = std::clamp(fps, 1, 60);
-        frameIntervalMs_ = 1000 / clamped;
+        // 上限 120Hz：移动端 100fps 目标需要推帧节奏跟得上渲染节拍
+        // （100Hz→10ms / 120Hz→8ms，poll 5ms 超时足以保证时钟精度）
+        const int clamped = std::clamp(fps, 1, 120);
+        frameIntervalMs_ = std::max(1, 1000 / clamped);
         periods_ = periodsFor(clamped);
         // 无 admin token = 本地/单用户模式（Termux 默认）：开放管理员命令；
         // 设置了 token = 多用户/公网模式：WS 侧只放行观赛型白名单。
@@ -236,12 +276,20 @@ public:
                     openAdmin_ ? "本地单用户模式（管理员命令无需 token）" : "多用户模式(管理员需 token)");
         std::fflush(stdout);
         auto last = std::chrono::steady_clock::now();
+        // 推帧走绝对时间网格：原先 lastFrameMs_ = 实际触发时刻会把每轮循环
+        // 的 ~2ms 开销累积进周期，100Hz 配置实测只有 ~83Hz。
+        uint64_t nextFrameMs = wallMs() + static_cast<uint64_t>(frameIntervalMs_);
         while (g_running) {
-            // 监听 fd + 所有 WS 连接；每轮 5ms 超时保证模拟时钟稳定
+            // 监听 fd + 所有 WS 连接；超时按「距下一帧」动态收敛，
+            // 上限 5ms 保证命令/连接事件不被帧节拍饿死。
+            const uint64_t beforeMs = wallMs();
+            int waitMs = (nextFrameMs > beforeMs)
+                ? static_cast<int>(std::min<uint64_t>(5, nextFrameMs - beforeMs)) : 0;
+            if (waitMs < 0) waitMs = 0;
             std::vector<pollfd> pfds;
             pfds.push_back(pollfd{fd_, POLLIN, 0});
             for (const auto& c : clients_) pfds.push_back(pollfd{c.fd, POLLIN, 0});
-            ::poll(pfds.data(), pfds.size(), 5);
+            ::poll(pfds.data(), pfds.size(), waitMs);
 
             if (pfds[0].revents & POLLIN) acceptOnce();
             for (size_t i = 1; i < pfds.size(); ++i)
@@ -257,8 +305,12 @@ public:
             net_->setNowMs(ms);
             app_.poll();          // 消费各会话上行命令（App::apply 唯一执行点）
             app_.advance(dt);     // 服务端时钟自走，与客户端帧率无关
-            if (ms - lastFrameMs_ >= static_cast<uint64_t>(frameIntervalMs_)) {
-                ++seq_; lastFrameMs_ = ms; pushFrames(ms);
+            if (ms >= nextFrameMs) {
+                ++seq_; pushFrames(ms);
+                nextFrameMs += static_cast<uint64_t>(frameIntervalMs_);
+                // 落后超过 4 帧时重新对齐，不做补偿式连推（避免 CPU 雪崩）
+                if (ms > nextFrameMs + static_cast<uint64_t>(frameIntervalMs_) * 4)
+                    nextFrameMs = ms + static_cast<uint64_t>(frameIntervalMs_);
             }
             if (ms - lastExpire_ >= 5000) { sessions_.expire(ms); lastExpire_ = ms; dropStaleClients(ms); }
             flushAll();   // 续发上一轮 EAGAIN 残留的字节
@@ -557,12 +609,12 @@ private:
         }
         if (!s->rateOk(ms)) { wsSend(c, "{\"type\":\"error\",\"code\":\"rate_limit\"}"); return; }
         Command cmd;
-        cmd.type = static_cast<Cmd>(static_cast<int>(tp));
+        cmd.type = static_cast<Cmd>(jsonInt(payload, "type", 0));
         cmd.a = static_cast<float>(jsonNum(payload, "a", 0));
         cmd.b = static_cast<float>(jsonNum(payload, "b", 0));
-        cmd.i = static_cast<int>(jsonNum(payload, "i", 0));
-        cmd.j = static_cast<int>(jsonNum(payload, "j", 0));
-        cmd.k = static_cast<int>(jsonNum(payload, "k", 0));
+        cmd.i = jsonInt(payload, "i", 0);
+        cmd.j = jsonInt(payload, "j", 0);
+        cmd.k = jsonInt(payload, "k", 0);
         if (!validateCommand(cmd, openAdmin_)) {
             wsSend(c, "{\"type\":\"error\",\"code\":\"invalid_command\"}"); return;
         }
@@ -645,12 +697,24 @@ private:
                 "{\"world\":{\"w\":%d,\"h\":%d},\"tile\":{\"w\":%d,\"h\":%d,\"elevPx\":%d},"
                 "\"agents\":{\"max\":%d,\"capDefault\":%d},\"tick\":{\"dt\":%.5f,\"dayLen\":%.1f},"
                 "\"history\":{\"sampleTicks\":%d,\"capacity\":%d},"
-                "\"council\":{\"cooldown\":%.1f,\"decreeDuration\":%.1f},"
+                "\"council\":{\"cooldown\":%.1f,\"decreeDuration\":%.1f,\"minParticipants\":%d,"
+                "\"elderVoteWeight\":%d,\"voteQuorum\":%.2f,\"historyCapacity\":%d,"
+                "\"boostMul\":%.2f,\"searchBonus\":%d},"
+                "\"vision\":{\"base\":%d,\"min\":%d,\"max\":%d,\"shareBonus\":%d,"
+                "\"shareDuration\":%.1f},"
+                "\"context\":{\"knownDecay\":%.1f,\"outcomeDecay\":%.1f,\"goalAvoid\":%.1f,"
+                "\"traitEffect\":%.2f,\"memoryEffect\":%.2f,\"recordSize\":%zu},"
                 "\"limits\":{\"viewportHalf\":%d,\"ticksPerCommand\":%d,\"wsMessage\":%zu}}",
                 WORLD_W, WORLD_H, TILE_W, TILE_H, ELEV_PX,
                 MAX_AGENTS, AGENT_CAP_DEFAULT, SIM_DT, DAY_LEN,
                 HISTORY_SAMPLE_TICKS, HISTORY_CAPACITY,
-                COUNCIL_COOLDOWN, DECREE_DURATION,
+                COUNCIL_COOLDOWN, DECREE_DURATION, COUNCIL_MIN_PARTICIPANTS,
+                COUNCIL_ELDER_VOTE_WEIGHT, COUNCIL_VOTE_QUORUM, COUNCIL_HISTORY_CAPACITY,
+                DECREE_BOOST_MUL, DECREE_SEARCH_BONUS,
+                VISION_BASE, VISION_MIN, VISION_MAX, VISION_SHARE_BONUS,
+                COUNCIL_SHARE_DURATION,
+                CTX_KNOWN_DECAY, CTX_OUTCOME_DECAY, CTX_GOAL_AVOID,
+                CTX_TRAIT_EFFECT, CTX_MEMORY_EFFECT, AGCTX_REC,
                 MAX_VIEWPORT_HALF, MAX_TICKS_PER_COMMAND, MAX_WS_MESSAGE);
             res.body = b; return res;
         }
@@ -679,13 +743,24 @@ private:
             kv(o, "deathsHunger", s.stats.deathsHunger);
             kv(o, "deathsThirst", s.stats.deathsThirst);
             kv(o, "deathsAge", s.stats.deathsAge);
+            kv(o, "deathsDisease", s.stats.deathsDisease);
+            kv(o, "deathsCold", s.stats.deathsCold);
+            kv(o, "deathsExhaustion", s.stats.deathsExhaustion);
+            kv(o, "deathsBirth", s.stats.deathsBirth);
+            kv(o, "carrying", s.colonyCapacity(s.world.activeColony));
+            kv(o, "crowd", s.crowdOf(s.world.activeColony));
             kv(o, "huts", s.hutCount); kv(o, "happy", s.stats.avgHappy);
-            kv(o, "food", s.world.stock.food); kv(o, "wood", s.world.stock.wood);
-            kv(o, "stone", s.world.stock.stone);
+            const Stockpile& st = s.colonyStock(s.world.activeColony);
+            kv(o, "food", st.food); kv(o, "wood", st.wood); kv(o, "stone", st.stone);
+            kv(o, "stockColony", s.world.activeColony);   // 口径：当前聚焦据点的库存
             kv(o, "decree", static_cast<int>(s.decree.type));
             kvs(o, "decreeName", decreeName(s.decree.type));
             kv(o, "decreeRemain", s.decree.remain);
             kv(o, "meetings", s.decree.meetings);
+            kv(o, "decreeAdherence", s.decree.adherence);
+            kvs(o, "decreeReason", councilReasonName(s.decree.reason));
+            kv(o, "decreeVoters", s.decree.voters);
+            kv(o, "decreeWinnerVotes", s.decree.winnerVotes);
             o += ",\"behaviors\":{";
             for (size_t k = 0; k < s.stats.behCounts.size(); ++k) {
                 if (k) o += ',';
@@ -723,6 +798,28 @@ private:
             kv(o, "freeSlots", s.freeSlotCount());
             kv(o, "historySamples", s.history.size());
             kv(o, "councilCooldown", s.councilCooldown());
+            kv(o, "councilRecords", s.councilHistory.size());
+            kv(o, "decreeAdherence", s.decree.adherence);
+            kv(o, "councilShared", s.decree.shared);
+            kv(o, "carrying", s.colonyCapacity(s.world.activeColony));
+            kv(o, "crowd", s.crowdOf(s.world.activeColony));
+            kv(o, "deathsDisease", s.stats.deathsDisease);
+            kv(o, "deathsCold", s.stats.deathsCold);
+            kv(o, "deathsExhaustion", s.stats.deathsExhaustion);
+            kv(o, "deathsBirth", s.stats.deathsBirth);
+            float vs = 0; int vn = 0;
+            for (int i = 0; i < s.ag.cap; ++i)
+                if (s.ag.alive[i]) { vs += static_cast<float>(s.visionRadius(i)); ++vn; }
+            kv(o, "avgVision", vn ? vs / vn : 0.f);
+            float kn = 0, ex = 0; int cn = 0;
+            for (int i = 0; i < s.ag.cap; ++i) {
+                if (!s.ag.alive[i]) continue;
+                const AgentContext& c = s.agentContext(i);
+                kn += c.known; ex += static_cast<float>(c.experience); ++cn;
+            }
+            kv(o, "avgKnown", cn ? kn / cn : 0.f);
+            kv(o, "avgExperience", cn ? ex / cn : 0.f);
+            kv(o, "ctxRecords", s.ag.cap);
             kv(o, "animPhase", s.animPhase());
             kv(o, "sessions", sessions_.size());
             kv(o, "wsClients", clients_.size());
@@ -739,10 +836,22 @@ private:
             kv(o, "participants", s.decree.participants);
             kv(o, "meetings", s.decree.meetings);
             kv(o, "cooldown", s.councilCooldown());
-            res.body = o + "}"; return res;
+            kv(o, "elders", s.decree.elders);
+            kv(o, "adherence", s.decree.adherence);
+            kvs(o, "reason", councilReasonName(s.decree.reason));
+            kv(o, "voters", s.decree.voters);
+            kv(o, "winnerVotes", s.decree.winnerVotes);
+            kv(o, "shared", s.decree.shared);
+            o += ",\"votes\":[";
+            for (size_t k = 0; k < s.decree.votes.size(); ++k) {
+                if (k) o += ',';
+                o += std::to_string(s.decree.votes[k]);
+            }
+            o += "]";
+            res.body = o + ",\"history\":" + s.councilJson() + "}"; return res;
         }
         if (path == "/api/log") {
-            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 1, 200);
+            const int lim = std::clamp(pathInt(qval(req.query, "limit").c_str()), 1, 200);
             const Sim& s = app_.sim;
             std::string o = "{\"count\":" + std::to_string(s.log.size()) + ",\"log\":[";
             int first = 0;
@@ -753,18 +862,18 @@ private:
             res.body = o + "]}"; return res;
         }
         if (path == "/api/history") {
-            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 0, HISTORY_CAPACITY);
+            const int lim = std::clamp(pathInt(qval(req.query, "limit").c_str()), 0, HISTORY_CAPACITY);
             res.body = historyToJson(app_.sim, lim); return res;
         }
         if (path == "/api/agents" || path.rfind("/api/agents/", 0) == 0) {
             const Sim& s = app_.sim;
             if (path.size() > 12) {
-                const int id = std::atoi(path.c_str() + 12);
+                const int id = pathInt(path.c_str() + 12);
                 if (id < 0 || id >= s.ag.cap) { res.code = 404; res.body = "{\"error\":\"no such agent\"}"; return res; }
                 res.body = agentJson(s, id); return res;
             }
-            const int off = std::clamp(std::atoi(qval(req.query, "offset").c_str()), 0, MAX_AGENTS);
-            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 1, 200);
+            const int off = std::clamp(pathInt(qval(req.query, "offset").c_str()), 0, MAX_AGENTS);
+            const int lim = std::clamp(pathInt(qval(req.query, "limit").c_str()), 1, 200);
             std::string o = "{\"cap\":" + std::to_string(s.ag.cap)
                 + ",\"pop\":" + std::to_string(s.stats.pop)
                 + ",\"offset\":" + std::to_string(off)
@@ -788,6 +897,11 @@ private:
             kv(o, "landComponents", t.landComponents); kv(o, "connectedLand", t.connectedLand);
             kv(o, "colonyCount", t.colonyCount);
             kv(o, "colonyRadius", static_cast<int>(COLONY_RADIUS));
+            kv(o, "areaPerPerson", COLONY_AREA_PER_PERSON);
+            kv(o, "hutCapacityBonus", HUT_CAPACITY_BONUS);
+            kv(o, "localDensityMax", LOCAL_DENSITY_MAX);
+            kv(o, "birthCooldown", BIRTH_COOLDOWN);
+            kv(o, "birthFoodCost", BIRTH_FOOD_COST);
             kv(o, "colonyMinGap", static_cast<int>(COLONY_MIN_GAP));
             kv(o, "trees", t.trees); kv(o, "berries", t.berries); kv(o, "stones", t.stones);
             o += ",\"biomes\":{";
@@ -805,8 +919,8 @@ private:
                 if (ms - lastColonyMs_ < 500) {
                     res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
                 }
-                const int x = static_cast<int>(jsonNum(req.body, "x", -1));
-                const int y = static_cast<int>(jsonNum(req.body, "y", -1));
+                const int x = jsonInt(req.body, "x", -1);
+                const int y = jsonInt(req.body, "y", -1);
                 Command c; c.type = Cmd::FoundColony;
                 c.a = static_cast<float>(x); c.b = static_cast<float>(y);
                 if (!validateCommand(c, true)) {
@@ -829,7 +943,7 @@ private:
             res.body = app_.sim.coloniesJson(); return res;
         }
         if (path.rfind("/api/colonies/", 0) == 0) {
-            const int id = std::atoi(path.c_str() + 14);
+            const int id = pathInt(path.c_str() + 14);
             const Colony* c = app_.sim.world.colony(id);
             if (!c) { res.code = 404; res.body = "{\"error\":\"no such colony\"}"; return res; }
             const Sim& s = app_.sim;
@@ -854,6 +968,8 @@ private:
                 }
             kv(o, "trees", trees); kv(o, "berries", berries);
             kv(o, "stones", stones); kv(o, "huts", huts);
+            const Stockpile& st = s.colonyStock(c->id);
+            kv(o, "food", st.food); kv(o, "wood", st.wood); kv(o, "stone", st.stone);
             res.body = o + "}"; return res;
         }
         if (path == "/api/snapshot") {
@@ -924,17 +1040,17 @@ private:
             return res;
         }
         if (path == "/api/command" && req.method == "POST") {
-            const uint64_t sid = static_cast<uint64_t>(jsonNum(req.body, "sid", 0));
+            const uint64_t sid = jsonUint(req.body, "sid");
             Session* s = sessions_.get(sid, ms);
             if (!s) { res.code = 400; res.body = "{\"ok\":false,\"error\":\"bad session\"}"; return res; }
             if (!s->rateOk(ms)) { res.code = 429; res.body = "{\"ok\":false,\"error\":\"rate limit\"}"; return res; }
             Command c;
-            c.type = static_cast<Cmd>(static_cast<int>(jsonNum(req.body, "type", 0)));
+            c.type = static_cast<Cmd>(jsonInt(req.body, "type", 0));
             c.a = static_cast<float>(jsonNum(req.body, "a", 0));
             c.b = static_cast<float>(jsonNum(req.body, "b", 0));
-            c.i = static_cast<int>(jsonNum(req.body, "i", 0));
-            c.j = static_cast<int>(jsonNum(req.body, "j", 0));
-            c.k = static_cast<int>(jsonNum(req.body, "k", 0));
+            c.i = jsonInt(req.body, "i", 0);
+            c.j = jsonInt(req.body, "j", 0);
+            c.k = jsonInt(req.body, "k", 0);
             if (!validateCommand(c, openAdmin_)) {
                 res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid command\"}"; return res;
             }
@@ -950,8 +1066,8 @@ private:
                 res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
             }
             Command c;
-            c.type = static_cast<Cmd>(static_cast<int>(jsonNum(req.body, "type", 0)));
-            c.i = static_cast<int>(jsonNum(req.body, "i", 0));
+            c.type = static_cast<Cmd>(jsonInt(req.body, "type", 0));
+            c.i = jsonInt(req.body, "i", 0);
             if (!validateCommand(c, true)) {
                 res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid command\"}"; return res;
             }
@@ -992,6 +1108,7 @@ private:
             res.body.clear();
         std::fclose(f);
         if (name.size() >= 3 && name.substr(name.size() - 3) == ".js") res.type = "text/javascript; charset=utf-8";
+        else if (name.size() >= 4 && name.substr(name.size() - 4) == ".css") res.type = "text/css; charset=utf-8";
         else if (name.size() >= 5 && name.substr(name.size() - 5) == ".html") res.type = "text/html; charset=utf-8";
         else if (name.size() >= 5 && name.substr(name.size() - 5) == ".json") res.type = "application/json; charset=utf-8";
         return res;

@@ -126,6 +126,7 @@ struct Frame {
     std::string historyJson;     // 统计图的时序数据（降频通道）
     std::string coloniesJson;    // 全局大陆上的殖民地清单（降频通道）
     std::string climateJson;     // 季节/天气/商队路线（降频通道）
+    std::string councilJson;     // 会议纪要 + 当前决议诊断（stats 降频通道，关键帧必带）
     int activeColony = 0;        // 当前聚焦的殖民地
     int colonyCount = 1;
     int season = 0;              // Season 枚举值
@@ -139,9 +140,21 @@ struct Frame {
     int tradeDeals = 0;          // 累计完成交易
     int pop = 0, births = 0, deaths = 0, huts = 0;
     int elders = 0;              // 老年居民数
+    // 单位面积容人限制 / 新增死因 / 生育诊断（随 meta 通道降频同步）
+    int carrying = 0;            // 当前聚焦据点承载量
+    float crowd = 0;             // 拥挤超量比例，0 = 未超载
+    int fertile = 0;             // 当前具备生育条件的居民数
+    int deathsHunger = 0, deathsThirst = 0, deathsAge = 0;
+    int deathsDisease = 0, deathsCold = 0, deathsExhaustion = 0, deathsBirth = 0;
     int decree = 0;              // Decree 枚举值（0 无决议）
     float decreeRemain = 0;      // 决议剩余秒
     int councilMeetings = 0;     // 累计议事次数
+    float avgVision = 0;         // 全体平均视野半径（tile，个体状态 + 信息共享推导）
+    float avgKnown = 0;          // 全体平均「已知资源点」记忆强度 0..1
+    float avgExperience = 0;     // 全体平均累计完成行为数（长期熟练度）
+    float decreeAdherence = 0;   // 遵守度 0..100（当前行为命中决议目标的人口占比）
+    int decreeReason = 0;        // CouncilReason 枚举值（最近一次会议）
+    int decreeVoters = 0, decreeWinnerVotes = 0;   // 最近一次会议加权票型摘要
     float avgHappy = 0, tickMs = 0;
     int food = 0, wood = 0, stone = 0;
     bool paused = false;

@@ -1,7 +1,7 @@
 # 浏览器渲染前端（前后端结构 · WebSocket） · v0.0.1.alpha.1
 
 模拟跑在 C++ 后端服务里，浏览器只负责渲染与输入。核心输出帧快照，浏览器上行命令，
-双方通过**一条 WebSocket 单连接双向**通信：服务端 30Hz 主动推帧，客户端不发轮询请求。
+双方通过**一条 WebSocket 单连接双向**通信：服务端默认 30Hz 主动推帧（`--fps` 可调至 100/120Hz，见根目录 README「移动端 100fps 性能」），客户端不发轮询请求。
 
 ## 快速开始
 
@@ -14,7 +14,7 @@ make server
 
 后端**同时托管本目录的静态文件与 WebSocket 端点**，一个端口即可完整游玩，
 不需要 WASM 工具链、不需要 Node、不需要额外 HTTP 服务。
-页面默认挂 `ws` 帧源；下拉里另有 `remote`（HTTP 轮询回退）与 `json`（离线快照夹具）。
+页面默认挂 `ws` 帧源；顶栏帧源菜单里另有 `remote`（HTTP 轮询回退）与 `json`（离线快照夹具）。
 
 前后端分离部署时：`RemoteFrameSource.create({ base })` 或
 `WebSocketFrameSource.create({ wsUrl: 'ws://后端地址/ws' })`，后端已带 CORS 头。
@@ -119,32 +119,37 @@ WS 控制帧：ping→pong 自动响应，close 正常关闭；客户端→服�
   "sel": {...} | null,
   "log": [...] | null,        // 2Hz
   "history": {...} | null,    // ~1Hz，统计图时序数据
-  "colonies": {...} | null    // ~1Hz，全局大陆上的殖民地清单
+  "colonies": {...} | null,   // ~1Hz，全局大陆上的殖民地清单
+  "climate": {...} | null,    // ~1Hz，季节/天气/商队路线
+  "council": {...} | null     // ~1Hz，会议纪要 + 当前决议诊断
 }
 ```
 
-`meta` 含 `dateLabel` / `phase` / `phaseName` / `elapsedDays` / `animPhase` / `repairs` 等时间、动画与诊断字段；
-`history` 结构为 `{ interval, capacity, count, samples: [[time,day,pop,elders,huts,food,wood,stone,happy,deaths,meetings,decree,[14 个行为计数]], ...] }`，
+`meta` 含 `dateLabel` / `phase` / `phaseName` / `elapsedDays` / `animPhase` / `repairs` 等时间、动画与诊断字段，另带 `carrying` / `crowd` / `fertile` 与七类 `deaths*` 计数：据点卡显示「人口/承载」与拥挤百分比（超载变红），`F3` 面板新增「承载与生育」「死因分布」两组；
+`history` 结构为 `{ interval, capacity, count, samples: [[time,day,pop,elders,huts,food,wood,stone,happy,deaths,meetings,decree,[15 个行为计数，含生育]], ...] }`，
 离线帧 `frame.json` 同样带 `history` 字段。
 `colonies` 结构为 `{ active, radius, minGap, max, count, list: [{id,name,x,y,day,tint,pop}, ...] }`，
-渲染器用它画小地图旗帜标记（白框 = 当前焦点）与 HUD 据点行；`app.js` 的「建据点」进入选址模式后点地图发 `FoundColony`，「切据点」轮换 `FocusColony`。
+DOM HUD 用它画大陆地图卡的旗帜标记（白框 = 当前焦点）与据点卡；`app.js` 的「建据点」进入选址模式后点地图发 `FoundColony`，「切据点」轮换 `FocusColony`。
 
 `merge()` 把「握手静态数据 + 增量帧」合成成 `CanvasRenderer` 期望的完整帧形状：
 按 `view` 窗口从全图切出 `biome/elev`、复用小地图、解码精灵、保留降频字段的上次值。
 **渲染器因此完全不感知增量协议**，换成 WebGL 也不用改协议层。
-新连接首帧强制全量 `meta/dots/log`，避免前端合成出空 meta 骨架。
+`council` 结构为 `{ capacity, count, meetings, adherence, reason, voters, winnerVotes, votes[6], records:[{i,time,day,decree,reason,participants,elders,voters,winnerVotes,votes[6]}] }`；降频帧为 `null` 时 `merge()` 沿用上一份，`F3` 面板展示上届会议与纪要容量。
+新连接首帧强制全量 `meta/dots/log`，避免前端合成出空 meta 骨架；**关键帧不受降频标志影响，始终自包含 meta 与全部 ~1Hz 通道**，因此 resync 后纪要/遵守度/票型可立即重建，无需等下一个统计帧。
 
 精灵打包格式（9 字节）：`x*16(u16) y*16(u16) kind(u8) variant|overlay<<6(u8) flip(u8) id+1(u16)`；
 `flip` 位0 = 水平翻转、位2 = 年长外观，`overlay` = 0 无 / 1 Zzz / 2 聊天气泡 / 3 议事气泡。
 `kind` 对应 `SprKind`：0/1 树、2/3 浆果丛、4 石、5 屋、6/7 篝火、8 居民；
 居民 `variant = model*6 + facing*2 + frame`（8 种外观模型，见 `palette.js` 的 `MODELS`）。
 
-## 呈现与输入（v0.0.1.alpha.1）
+## 呈现与输入
 
+- **DOM HUD**：`ui.css` + `ui.js` + `index.html` 负责全部界面；`canvas-renderer.js` 只画等距世界，
+  两者按帧快照节流（~11Hz DOM / 100fps 画布）互不阻塞。详见仓库根 `功能扩展-前端UI重构.md`。
 - **DPR**：`renderer.resize(w,h,dpr)` 放大 backing store，绘制坐标仍是 CSS 像素；手机高分屏不发虚
 - **烘焙缓存**：静态瓦片层按视口矩形离屏烘焙，精灵按 `(kind,variant,overlay,flip,zoom,id)` 烘焙图集，
   重复帧只做 `drawImage`（`make webcheck` 验证二次渲染零新建离屏画布）
-- **响应式**：窄屏 HUD 两行、帮助面板/选中面板/日志自适应，`touch-action:none` + `100dvh`
+- **响应式**：`100dvh` flex 布局，手机端情报条横滑、地图缩角、抽屉变底部 sheet、动作坞横滑；`touch-action:none`
 - **输入**：`pointer` 事件统一鼠标/触摸/笔，拖拽平移（6px 阈值区分点选）、双指捏合缩放、滚轮 80ms 节流
 - **光晕**：夜间按真实篝火精灵位置叠加 `lighter` 混合，最多 8 处
 
@@ -160,6 +165,7 @@ WS 握手与 HTTP 握手都会核对，不匹配时明确报错并停止渲染�
 | 帧从哪来 | `FrameSourceRegistry` | `WebSocketFrameSource`、`RemoteFrameSource`（HTTP 轮询）、`JsonFileFrameSource` |
 | 帧怎么画 | `CanvasFrontendPlugin` → `CanvasRenderer` | Canvas 2D 等距像素渲染 |
 | 输入怎么回去 | `CMD` 枚举 → `Command` | WS 文本帧 / `/api/command` |
+| 界面怎么更新 | `GameUI`（`ui.js`） | 资源胶囊 / 情报卡 / 抽屉 / 检视卡 / 独立小地图 |
 
 `WebSocketFrameSource` 继承 `RemoteFrameSource` 复用 `merge()`，只覆盖
 `connect / command / tick / pull`：`tick()` 为空操作（服务端主动推），
@@ -173,6 +179,7 @@ C++ 侧的 `FrontendRegistry` 再提供一层对等抽象：`net` 插件输出 `
 
 - **换渲染器**：实现 `create(canvas, ctx)` 返回带 `resize(w,h)` 与 `render(frame)` 方法的对象，
   在 `app.js` 里替换 `CanvasFrontendPlugin`（WebGL / Three.js / DOM tile 均可）。
+- **改界面**：只动 `ui.css` / `ui.js` / `index.html`；`GameUI` 只依赖帧快照与 `onAction/onSource` 两个回调。
 - **加帧源**：`sources.add(name, desc, async opts => src)`，`src` 需提供 `frame()`、`command(c)`、`tick()`、`live`。
 - **加命令**：`include/col/Frame.hpp` 的 `Cmd` 枚举末尾加项，同步 `palette.js` 的 `CMD`，
   在 `App::apply` 实现并按需加入 `networkCommandAllowed` 白名单。
@@ -181,9 +188,9 @@ C++ 侧的 `FrontendRegistry` 再提供一层对等抽象：`net` 插件输出 `
 
 ```bash
 make dump       # 生成 frontends/web/frame.json（800 人 × 600 tick 的完整帧）
-make webcheck   # Node + mock Canvas 跑离线帧渲染路径，38 项断言
+make webcheck   # Node + mock Canvas 跑离线帧渲染路径，39 项断言
 ```
-页面帧源下拉里的 `json` 项走这份快照，可平移/缩放/选人但模拟不推进，用于回放与渲染回归。
+页面帧源菜单里的 `json` 项走这份快照，可平移/缩放/点选高亮但模拟不推进，用于回放与渲染回归。离线选人会显示最小检视卡，明确标注「快照不含逐人需求数据」且不会去 `/api/agents` 拉在线世界档案。
 
 ## 关于 WASM
 
@@ -195,7 +202,8 @@ make webcheck   # Node + mock Canvas 跑离线帧渲染路径，38 项断言
 
 ```bash
 make wstest     # WebSocket 协议层回归（26 项，RFC 6455 标准向量）
-make wse2e      # 自动起后端，跑 WS 端到端（43 项）
+make wse2e      # 自动起后端，跑 WS 端到端（50 项）
+make uie2e      # Chromium 真浏览器 DOM HUD / 响应式 / 交互回归（79 项）
 make locale2e   # Termux 本地单用户模式端到端（14 项）
 make e2e        # HTTP 轮询 + WebSocket 两套端到端
 ```

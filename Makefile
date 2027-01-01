@@ -3,6 +3,7 @@
 #   make              原生 SDL2 前端（Termux 下为 server）
 #   make deltatest     帧差分算法回归
 #   make sdl           显式构建原生 SDL2 前端
+#   make sdl3          显式构建原生 SDL3 前端（需 SDL3 + SDL3_ttf）
 #   make server       HTTP + WebSocket 后端（前后端结构主路径，零第三方依赖）
 #   make e2e          启动后端，跑 HTTP 轮询 + WebSocket 两套端到端验证
 #   make wse2e        只跑 WebSocket 端到端
@@ -10,6 +11,8 @@
 #   make wstest       WebSocket 协议层回归（RFC 6455 标准向量）
 #   make test         逻辑 / 协议 / 会话 / 插件回归（无需 SDL）
 #   make dump         导出离线帧快照 frame.json（回放 / 渲染回归夹具）
+#   make perfbench    浏览器前端 JS 侧帧成本基准（100fps 预算 10ms）
+#   make fpsprobe     起 100Hz 后端并验证主动推帧率达标
 #   make wasm         [备选] 整体编译到 WASM（需 emcc，含 SDL2 前端）
 #   make list         列出已注册前端插件
 # 服务端参数：--version / --allow-lan / --admin-token / --fps / --port / --seed / --agents
@@ -34,6 +37,8 @@ CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
 INCLUDES := -Iinclude
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf 2>/dev/null)
 SDL_LIBS := $(shell pkg-config --libs sdl2 SDL2_ttf 2>/dev/null)
+SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 SDL3_ttf 2>/dev/null)
+SDL3_LIBS := $(shell pkg-config --libs sdl3 SDL3_ttf 2>/dev/null)
 
 BUILD := build
 CORE_SRCS := src/core/World.cpp src/core/Sim.cpp src/core/Frame.cpp src/core/FrameDelta.cpp \
@@ -42,12 +47,15 @@ SDL_SRCS := frontends/sdl/Art.cpp frontends/sdl/Render.cpp \
             frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp
 CORE_OBJS := $(patsubst src/core/%.cpp,$(BUILD)/core/%.o,$(CORE_SRCS))
 SDL_OBJS := $(patsubst frontends/sdl/%.cpp,$(BUILD)/sdl/%.o,$(SDL_SRCS))
+SDL3_SRCS := frontends/sdl3/Art.cpp frontends/sdl3/Render.cpp \
+             frontends/sdl3/SDLFrontend.cpp frontends/sdl3/main.cpp
+SDL3_OBJS := $(patsubst frontends/sdl3/%.cpp,$(BUILD)/sdl3/%.o,$(SDL3_SRCS))
 NET_SRCS := frontends/net/NetworkFrontend.cpp frontends/net/server.cpp
 NET_OBJS := $(patsubst frontends/net/%.cpp,$(BUILD)/net/%.o,$(NET_SRCS))
-DEPS := $(CORE_OBJS:.o=.d) $(SDL_OBJS:.o=.d) $(NET_OBJS:.o=.d)
+DEPS := $(CORE_OBJS:.o=.d) $(SDL_OBJS:.o=.d) $(SDL3_OBJS:.o=.d) $(NET_OBJS:.o=.d)
 CORE_LIB := $(BUILD)/libcolony_core.a
 
-.PHONY: all sdl server e2e wse2e locale2e wstest deltatest test dump wasm list webcheck synthcheck bench clean
+.PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest test dump wasm list webcheck synthcheck bench perfbench fpsprobe clean
 
 ifeq ($(TERMUX),1)
 all: server          # 手机无 X11：默认只编后端，浏览器即前端
@@ -57,7 +65,7 @@ all: $(BUILD)/colony
 sdl: $(BUILD)/colony
 endif
 
-$(BUILD)/core $(BUILD)/sdl $(BUILD)/net:
+$(BUILD)/core $(BUILD)/sdl $(BUILD)/sdl3 $(BUILD)/net:
 	mkdir -p $@
 
 $(BUILD)/net/%.o: frontends/net/%.cpp | $(BUILD)/net
@@ -68,6 +76,13 @@ $(BUILD)/core/%.o: src/core/%.cpp | $(BUILD)/core
 
 $(BUILD)/sdl/%.o: frontends/sdl/%.cpp | $(BUILD)/sdl
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
+
+check-sdl3:
+	@pkg-config --exists sdl3 SDL3_ttf || { echo "未找到 SDL3 / SDL3_ttf（需 pkg-config 与开发包），跳过 sdl3 前端"; exit 1; }
+	@pkg-config --atleast-version=3.4.0 sdl3 || { echo "sdl3 前端需要 SDL3 >= 3.4.0（PIXELART 缩放 / 渲染器级默认缩放）"; exit 1; }
+
+$(BUILD)/sdl3/%.o: frontends/sdl3/%.cpp | $(BUILD)/sdl3 check-sdl3
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(SDL3_CFLAGS) -MMD -MP -c $< -o $@
 
 $(CORE_LIB): $(CORE_OBJS)
 	ar rcs $@ $^
@@ -101,6 +116,15 @@ e2e: server
 	node tools/e2e.mjs http://127.0.0.1:18089 && \
 	node tools/ws-e2e.mjs http://127.0.0.1:18089
 
+# 真实浏览器里的 DOM HUD / 响应式回归（Chromium + Puppeteer）
+uie2e: server
+	@set -e; \
+	./build/colony_server --port 18092 --seed 2026 --agents 600 \
+	  > $(TMPROOT)/colony_uie2e_server.log 2>&1 & \
+	pid=$$!; trap 'kill $$pid 2>/dev/null || true' EXIT; \
+	sleep 1; \
+	node tools/ui-e2e.cjs http://127.0.0.1:18092
+
 # Termux / 本地单用户模式端到端（无 token，验证管理员命令可用）
 locale2e: server
 	node tools/local-e2e.mjs ./build/colony_server
@@ -117,8 +141,13 @@ wse2e: server
 $(BUILD)/colony: $(SDL_OBJS) $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(SDL_OBJS) $(CORE_LIB) -o $@ $(SDL_LIBS)
 
+sdl3: $(BUILD)/colony_sdl3
+
+$(BUILD)/colony_sdl3: $(SDL3_OBJS) $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $(SDL3_OBJS) $(CORE_LIB) -o $@ $(SDL3_LIBS)
+
 # 逻辑 + 帧协议 + 插件注册表回归（不依赖 SDL）
-$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc $(CORE_LIB)
+$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
 
 test: $(BUILD)/colony_tests
@@ -139,6 +168,20 @@ list: $(BUILD)/colony_dump
 webcheck: dump
 	@command -v node >/dev/null || { echo "未找到 node：跳过 webcheck"; exit 1; }
 	node tools/webcheck.mjs
+
+# 浏览器前端 JS 侧帧成本基准：100fps 帧预算 10ms，看 P95 余量
+perfbench: $(BUILD)/colony_dump
+	@command -v node >/dev/null || { echo "未找到 node：跳过 perfbench"; exit 1; }
+	node tools/perfbench.mjs
+
+# 100Hz 推帧达标探针（自动起后端，端口 18099）
+fpsprobe: server
+	@set -e; \
+	./build/colony_server --port 18099 --seed 2026 --agents 800 --fps 100 \
+	  > $(TMPROOT)/colony_fpsprobe_server.log 2>&1 & \
+	pid=$$!; trap 'kill $$pid 2>/dev/null || true' EXIT; \
+	sleep 1; \
+	node tools/fps-probe.mjs http://127.0.0.1:18099 100 2000
 
 # 无 SDL2 开发库时，用头文件桩校验原生前端的编译与链接
 synthcheck: $(CORE_LIB)

@@ -61,7 +61,7 @@
 
 ## 5. 支持统计图
 
-核心侧 `HistorySample` 环形缓冲：每 `HISTORY_SAMPLE_TICKS`（60 tick / 2 模拟秒）采一次，容量 180 点，记录时间、天数、人口、长者、房屋、三种库存、幸福、死亡、议事次数、决议类型与**14 种行为的完整分布**。`historyToJson()` 是离线快照、增量帧 `history` 降频通道（~1Hz）与 `/api/history` 的同一份实现。
+核心侧 `HistorySample` 环形缓冲：每 `HISTORY_SAMPLE_TICKS`（60 tick / 2 模拟秒）采一次，容量 180 点，记录时间、天数、人口、长者、房屋、三种库存、幸福、死亡、议事次数、决议类型与**15 种行为的完整分布（含生育）**。`historyToJson()` 是离线快照、增量帧 `history` 降频通道（~1Hz）与 `/api/history` 的同一份实现。
 
 前端 `frontends/web/charts.js` 用 Canvas 2D 自绘（无第三方库），`G` / `F2` / 「统计图」按钮打开：
 

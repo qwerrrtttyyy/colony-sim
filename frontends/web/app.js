@@ -1,54 +1,106 @@
 // ============================================================
 // app.js —— 浏览器前端装配层（前后端结构）
-//  帧源插件 × 渲染插件 × 输入命令，三者互不感知具体实现
+//  帧源插件 × 渲染插件 × DOM HUD × 输入命令，四者互不感知具体实现
 //
-// v0.0.1.alpha.1：设备像素比、pointer/触摸与捏合、诚实的交互状态、
-//  首帧视口推送、滚轮限流保护、服务端错误提示。
+//  画布只负责画等距世界；所有 HUD / 面板 / 抽屉 / 小地图 / 统计图
+//  由 ui.js 按帧快照节流更新。帧协议与命令枚举保持零改动。
 // ============================================================
 import { CMD } from './palette.js';
 import { FrameSourceRegistry, WebSocketFrameSource, RemoteFrameSource, JsonFileFrameSource } from './frame-source.js';
 import { CanvasFrontendPlugin } from './canvas-renderer.js';
 import { AnimationDirector } from './animation.js';
+import { GameUI } from './ui.js';
 
 const canvas = document.getElementById('view');
 const renderer = CanvasFrontendPlugin.create(canvas);
-const anim = new AnimationDirector({ fps: 60 });
+// 目标帧率：URL ?fps=N 可覆盖（60..120），默认 100。
+const viewQEarly = new URLSearchParams(location.search);
+const TARGET_FPS = Math.max(60, Math.min(120, Number(viewQEarly.get('fps')) || 100));
+const anim = new AnimationDirector({ fps: TARGET_FPS });
 const sources = new FrameSourceRegistry();
-sources.add('ws', 'WebSocket 单连接双向（服务端主动推帧 · 主路径）', WebSocketFrameSource.create);
-sources.add('remote', 'HTTP 轮询后端（回退 / 对比路径）', RemoteFrameSource.create);
-sources.add('json', '离线快照 frame.json（回放 / 渲染回归夹具）', JsonFileFrameSource.create);
-
-const els = {
-  source: document.getElementById('source'),
-  status: document.getElementById('status'),
-  pause: document.getElementById('pause'),
-  zoomIn: document.getElementById('zoomIn'),
-  zoomOut: document.getElementById('zoomOut'),
-  help: document.getElementById('help'),
-  debug: document.getElementById('debug'),
-  charts: document.getElementById('charts'),
-  found: document.getElementById('found'),
-  focus: document.getElementById('focus'),
-  ver: document.getElementById('ver')
-};
-for (const n of sources.names()) {
-  const o = document.createElement('option');
-  o.value = n; o.textContent = `${n} — ${sources.describe(n)}`;
-  els.source.appendChild(o);
-}
+sources.add('ws', 'WebSocket 单连接 · 服务端主动推帧', WebSocketFrameSource.create);
+sources.add('remote', 'HTTP 轮询后端 · 回退 / 对比路径', RemoteFrameSource.create);
+sources.add('json', '离线快照 frame.json · 渲染回放夹具', JsonFileFrameSource.create);
 
 let src = null, frame = null, last = performance.now(), fps = 60, frameMs = 0;
-// 便于回归/分享链接直接指定初始视图（不影响正常游玩）
-const viewQ = new URLSearchParams(location.search);
+// 帧耗时环形窗口：100fps 预算 10ms，用 P95 判断是否达标（比瞬时值抗抖动）
+const FRAME_SAMPLES = 120;
+const frameSamples = new Float32Array(FRAME_SAMPLES);
+let frameSampleN = 0, frameSampleIdx = 0, frameP95 = 0;
+function pushFrameSample(ms) {
+  frameSamples[frameSampleIdx] = ms;
+  frameSampleIdx = (frameSampleIdx + 1) % FRAME_SAMPLES;
+  if (frameSampleN < FRAME_SAMPLES) frameSampleN++;
+  if (frameSampleN >= 30 && frameSampleIdx % 12 === 0) {   // 每 12 帧算一次，避免每帧排序
+    const a = Array.from(frameSamples.subarray(0, frameSampleN)).sort((x, y) => x - y);
+    frameP95 = a[Math.floor((a.length - 1) * 0.95)];
+  }
+}
+const viewQ = viewQEarly;
 let showHelp = viewQ.get('help') === '1', showDebug = viewQ.get('debug') === '1',
-    showCharts = viewQ.get('charts') === '1', statusAt = 0, viewportPushed = false,
-    placingColony = false;
+    showCharts = viewQ.get('charts') === '1', viewportPushed = false,
+    placingColony = false, connText = '连接中', srcName = sources.names()[0], statusAt = 0;
+
+// ---------- UI 回调：命令与帧源 ----------
 function emit(c) { if (src) src.command(c); }
+function afterCommand() { if (!src?.live) draw(); }
+
+function handleAction(action, arg) {
+  switch (action) {
+    case 'pause': emit({ type: CMD.Pause }); break;
+    case 'zoomIn': emit({ type: CMD.ZoomIn }); break;
+    case 'zoomOut': emit({ type: CMD.ZoomOut }); break;
+    case 'follow': emit({ type: CMD.Follow }); break;
+    case 'save': emit({ type: CMD.Save }); ui.toast('已保存世界'); break;
+    case 'load': emit({ type: CMD.Load }); ui.toast('已载入世界'); break;
+    case 'new': emit({ type: CMD.NewWorld }); ui.toast('新世界已生成'); break;
+    case 'speed': {
+      const t = arg === 4 ? CMD.Speed4 : arg === 2 ? CMD.Speed2 : CMD.Speed1;
+      emit({ type: t }); break;
+    }
+    case 'found':
+      placingColony = !placingColony;
+      ui.toast(placingColony ? '点击地图选择新据点位置' : '已取消选址');
+      break;
+    case 'focus': {
+      const list = frame && frame.colonies && frame.colonies.list;
+      if (!list || !list.length) break;
+      const at = list.findIndex(c => c.id === frame.colonies.active);
+      emit({ type: CMD.FocusColony, i: list[(at + 1 + list.length) % list.length].id });
+      break;
+    }
+    case 'focusColony': emit({ type: CMD.FocusColony, i: arg }); break;
+    case 'help': showHelp = !showHelp; showDebug = showCharts = false; emit({ type: CMD.ToggleHelp }); break;
+    case 'debug': showDebug = !showDebug; showHelp = showCharts = false; emit({ type: CMD.ToggleDebug }); break;
+    case 'charts': showCharts = !showCharts; showHelp = showDebug = false; anim.markDirty(); break;
+    case 'closeDrawer': showHelp = showDebug = showCharts = false; break;
+    default: return;
+  }
+  ui.update(frame, uiState, true);   // 交互后立即同步 HUD 状态（绕过节流）
+  afterCommand();
+}
+
+const ui = new GameUI({
+  onAction: handleAction,
+  onSource: (name) => switchSource(name)
+});
+ui.setSources(sources.names(), (n) => sources.describe(n), sources.names()[0]);
+
+function uiState() {
+  return {
+    live: !!(src && src.live),
+    connText,
+    srcName,
+    rendererName: renderer.name,
+    placingColony, showHelp, showDebug, showCharts,
+    paused: !!(frame && frame.meta && frame.meta.paused)
+  };
+}
+
 function resize() {
   const r = canvas.getBoundingClientRect();
   const dpr = (typeof devicePixelRatio !== 'undefined') ? devicePixelRatio : 1;
   renderer.resize(Math.max(320, Math.floor(r.width)), Math.max(240, Math.floor(r.height)), dpr);
-  // 在线帧源：等下一帧（其 view 已按新画布算好），避免用旧 frame 与新中心错位闪一下
   if (frame && !(src && src.live)) draw();
 }
 
@@ -60,17 +112,15 @@ async function switchSource(name) {
     viewportPushed = false;
     if (frame && frame.sprites) anim.accept(frame.sprites);
     anim.setContinuous(!!src.live);
-    updateStatus();
+    ui.setSource(name);
+    srcName = name;
+    connText = `帧源 ${name}${src.live ? ' · ' + src.desc : ' · 离线'}`;
+    ui.update(frame, uiState, true);
   } catch (e) {
-    els.status.textContent = `帧源加载失败：${e.message}`;
+    connText = `帧源加载失败：${e.message}`;
+    ui.toast(connText);
     console.error(e);
   }
-}
-function updateStatus() {
-  if (!src) return;
-  const extra = src.live ? ` · ${src.desc}` : '';
-  els.status.textContent = `帧源 ${els.source.value} · 渲染 ${renderer.name}${extra}`
-    + (placingColony ? ' · 选址中：点地图选定新殖民地位置' : '');
 }
 
 function draw(animState = null) {
@@ -78,16 +128,15 @@ function draw(animState = null) {
   const t0 = performance.now();
   frame.meta.fps = fps;
   frame.meta.frameMs = frameMs;
-  frame.meta.showHelp = showHelp;
-  frame.meta.showDebug = showDebug;
-  frame.meta.showCharts = showCharts;
+  frame.meta.frameP95 = frameP95;
+  frame.meta.targetFps = TARGET_FPS;
+  frame.meta.frameBudgetOk = frameP95 > 0 && frameP95 <= (1000 / TARGET_FPS);
   renderer.render(frame, animState);
   const t1 = performance.now();
   frameMs = t1 - t0;
+  pushFrameSample(frameMs);
   fps = fps * 0.9 + (1000 / Math.max(1, t1 - last)) * 0.1;
   last = t1;
-  // 按钮文本跟着服务端真实状态走，不再本地假装
-  if (els.pause) els.pause.textContent = frame.meta.paused ? '继续' : '暂停';
 }
 
 function loop() {
@@ -103,9 +152,15 @@ function loop() {
   // 动画调度器是唯一绘制节拍：新帧、交互、相位变化都会触发重绘，其余跳过
   const st = anim.tick();
   if (st) draw(st);
+  // HUD 由帧快照驱动，内部节流到 ~11Hz；世界画布仍保持 100fps
+  // 传 getter：节流未命中时不构造状态快照，100fps 主循环零额外分配
+  ui.update(frame, uiState);
   // 首帧到达后再推非对称视口（此前 frame 为 null 会被静默跳过）
   if (!viewportPushed && frame && src && src.live) { viewportPushed = true; pushViewport(); }
-  if (src && src.live && performance.now() - statusAt > 1000) { statusAt = performance.now(); updateStatus(); }
+  if (src && src.live && performance.now() - statusAt > 1000) {
+    statusAt = performance.now();
+    connText = `${srcName} · ${src.desc || '在线'}`;
+  }
   requestAnimationFrame(loop);
 }
 
@@ -121,7 +176,7 @@ document.addEventListener('keydown', (e) => {
   };
   if (k === 'g' || k === 'f2') {    // 统计图是纯前端本地视图，不走服务端命令
     e.preventDefault();
-    toggleCharts();
+    handleAction('charts');
     return;
   }
   if (k === 'f12') {                 // 截图是纯前端本地副作用，不走服务端命令
@@ -137,10 +192,11 @@ document.addEventListener('keydown', (e) => {
   const t = map[k];
   if (t === undefined) return;
   e.preventDefault();
-  if (t === CMD.ToggleHelp) showHelp = !showHelp;
-  if (t === CMD.ToggleDebug) showDebug = !showDebug;
+  if (t === CMD.ToggleHelp) { showHelp = !showHelp; showDebug = showCharts = false; }
+  if (t === CMD.ToggleDebug) { showDebug = !showDebug; showHelp = showCharts = false; }
   emit({ type: t });
-  if (!src?.live) draw();
+  ui.update(frame, uiState, true);
+  afterCommand();
 });
 
 const keys = new Set();
@@ -156,7 +212,7 @@ setInterval(() => {
   if (keys.has('d') || keys.has('arrowright')) dx += step;
   if (!dx && !dy) return;
   emit({ type: CMD.Pan, a: (dx / 32 + dy / 16) * 16, b: (dy / 16 - dx / 32) * 8 });
-  if (!src.live) draw();
+  afterCommand();
 }, 50);
 
 // ---------- Pointer：鼠标 / 触摸 / 笔统一 ----------
@@ -168,10 +224,10 @@ function pick(e, r) {
   if (placingColony) {
     emit({ type: CMD.FoundColony, a: Math.floor(tx), b: Math.floor(ty) });
     placingColony = false;
-    if (els.found) els.found.textContent = '建据点';
-    updateStatus();
+    ui.toast('已提交选址');
+    ui.update(frame, uiState, true);
   } else emit({ type: CMD.Select, a: tx, b: ty });
-  if (!src?.live) draw();
+  afterCommand();
 }
 canvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
@@ -214,7 +270,7 @@ function endPointer(e) {
   if (drag && single && !drag.moved && drag.button === 0) pick(e, canvas.getBoundingClientRect());
   drag = null;
   if (pointers.size < 2) pinchDist = 0;
-  if (!src?.live) draw();
+  afterCommand();
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
@@ -226,30 +282,9 @@ canvas.addEventListener('wheel', (e) => {
   if (now - lastWheel < 80) return;   // 避免连续滚动撞上 60/s 命令限流
   lastWheel = now;
   emit({ type: e.deltaY > 0 ? CMD.ZoomOut : CMD.ZoomIn });
-  if (!src?.live) draw();
+  afterCommand();
 }, { passive: false });
 
-els.source.addEventListener('change', () => switchSource(els.source.value));
-els.pause.addEventListener('click', () => emit({ type: CMD.Pause }));
-els.zoomIn.addEventListener('click', () => { emit({ type: CMD.ZoomIn }); if (!src?.live) draw(); });
-els.zoomOut.addEventListener('click', () => { emit({ type: CMD.ZoomOut }); if (!src?.live) draw(); });
-els.help.addEventListener('click', () => { showHelp = !showHelp; emit({ type: CMD.ToggleHelp }); if (!src?.live) draw(); });
-els.debug.addEventListener('click', () => { showDebug = !showDebug; emit({ type: CMD.ToggleDebug }); if (!src?.live) draw(); });
-function toggleCharts() { showCharts = !showCharts; anim.markDirty(); if (!src?.live) draw(); }
-if (els.charts) els.charts.addEventListener('click', toggleCharts);
-if (els.found) els.found.addEventListener('click', () => {
-  placingColony = !placingColony;
-  els.found.textContent = placingColony ? '取消选址' : '建据点';
-  updateStatus();
-});
-if (els.focus) els.focus.addEventListener('click', () => {
-  const list = frame && frame.colonies && frame.colonies.list;
-  if (!list || !list.length) return;
-  const at = list.findIndex(c => c.id === frame.colonies.active);
-  const next = list[(at + 1 + list.length) % list.length];
-  emit({ type: CMD.FocusColony, i: next.id });
-  if (!src?.live) draw();
-});
 window.addEventListener('resize', () => { resize(); pushViewport(); });
 
 // 窗口尺寸 → 非对称视口半径（宽屏不再被强制成正方形）
@@ -263,11 +298,10 @@ function pushViewport() {
 }
 
 // 页脚版本号：优先取服务端 /api/health（单一版本源）
-if (els.ver) {
-  fetch('/api/health').then(r => r.json()).then(h => {
-    if (h.version) els.ver.textContent = `v${h.version}`;
-  }).catch(() => {});
-}
+fetch('/api/health').then(r => r.json()).then(h => {
+  const el = document.getElementById('ver');
+  if (h.version && el) el.textContent = `v${h.version}`;
+}).catch(() => {});
 
 resize();
 await switchSource(sources.names()[0]);

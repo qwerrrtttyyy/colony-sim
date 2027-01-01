@@ -19,15 +19,44 @@ namespace col {
 
 enum class Beh : uint8_t {
     Idle = 0, Wander, Forage, EatStock, Drink, SleepGround, SleepHut,
-    Socialize, ChopWood, GatherStone, BuildHut, Fish, Rest, Discuss, COUNT
+    Socialize, ChopWood, GatherStone, BuildHut, Fish, Rest, Discuss, Mate, COUNT
 };
 const char* behName(Beh b);
+
+// 个体 context：出生人格（稳定） + 记忆经验（事件写入、随时间衰减）。
+// 与 Agents 的 SoA 列分离，避免改动存档代理记录长度；整段独立持久化。
+struct AgentContext {
+    // 人格 0..255 → [0,1]；出生时由 rng 派生，终身不变
+    uint8_t caution = 0;        // 谨慎：失败回避、夜间收敛
+    uint8_t sociability = 0;    // 好社交：社交 / 议事偏好
+    uint8_t attachment = 0;     // 恋家：回据点、睡眠、休养
+    uint8_t industry = 0;       // 勤勉：采集、建造、垂钓
+    // 记忆：全部随档持久化，热载入后个体经历延续
+    uint8_t lastBeh = 0;        // 最近一次行为（Beh 枚举）
+    uint8_t successStreak = 0;  // 连续成功（饱和 15）
+    uint8_t failStreak = 0;     // 连续失败（饱和 15）
+    uint16_t lastGoal = 0xFFFF; // 最近失败的目标 tile，0xFFFF 表示无
+    float goalAvoid = 0.f;      // 回避该目标剩余秒
+    float known = 0.f;          // 已知资源点记忆强度 0..1
+    float outcome = 0.f;        // 近期成败倾向 -1..1
+    uint32_t experience = 0;    // 累计完成的行为数（长期熟练度）
+};
 
 // 议事决议：居民商量后形成的短期 colony 共识，影响全体效用评分
 enum class Decree : uint8_t {
     None = 0, Quarry, Lumber, Fish, Build, Recover, COUNT
 };
 const char* decreeName(Decree d);
+// 决议 → 该决议鼓励的行为；None 返回 Beh::COUNT（哨兵）
+Beh decreeBehavior(Decree d);
+
+// 议题成因：会议纪要里「为什么这么决定」的可枚举理由
+enum class CouncilReason : uint8_t {
+    StatusQuo = 0, FoodShortage, StoneShortage, WoodShortage,
+    HousingShortage, LowMorale, COUNT
+};
+const char* councilReasonName(CouncilReason r);
+CouncilReason reasonForDecree(Decree d);
 
 // 统计图数据源：定时采样的时间序列点（核心侧环形缓冲，随帧/API 输出）
 struct HistorySample {
@@ -99,6 +128,7 @@ struct Agents {
     std::vector<float> waitT;      // 协程等待剩余秒
     std::vector<float> evalT;      // 距下次效用重估
     std::vector<float> socialCd;   // 社交冷却
+    std::vector<float> birthCd;    // 生育冷却（运行态，不进存档代理记录）
     std::vector<uint16_t> look;    // 外观种子
     std::vector<Task> task;
     std::vector<std::vector<int>> path;
@@ -203,6 +233,8 @@ public:
         float avgHappy = 0;
         int births = 0, deaths = 0;
         int deathsHunger = 0, deathsThirst = 0, deathsAge = 0;
+        // 新增死因：疫病（拥挤）、失温、过劳、难产
+        int deathsDisease = 0, deathsCold = 0, deathsExhaustion = 0, deathsBirth = 0;
         std::array<int, static_cast<size_t>(Beh::COUNT)> behCounts{};
     } stats;
 
@@ -212,7 +244,28 @@ public:
         float remain = 0;
         int participants = 0;
         int meetings = 0;
+        int elders = 0;              // 本届会议长者数
+        CouncilReason reason = CouncilReason::StatusQuo;
+        float adherence = 0;         // 遵守度 0..100：当前行为命中决议目标的人口占比
+        int voters = 0;              // 加权总票数
+        int winnerVotes = 0;         // 胜出议题得票
+        int shared = 0;              // 本届会议共享的已知资源点数
+        std::array<int, static_cast<size_t>(Decree::COUNT)> votes{};  // 各议题加权票
     } decree;
+
+    // 会议纪要：环形缓冲，运行态可观测；不写入存档（载入/换世界重置）
+    struct CouncilRecord {
+        float time = 0;
+        int day = 1;
+        int index = 0;               // 第几次会议
+        int decree = 0;
+        int reason = 0;
+        int participants = 0, elders = 0;
+        int voters = 0, winnerVotes = 0;
+        int shared = 0;              // 议事共享的已知资源点数
+        std::array<int, static_cast<size_t>(Decree::COUNT)> votes{};
+    };
+    std::deque<CouncilRecord> councilHistory;
 
     std::deque<std::string> log;
 
@@ -236,7 +289,8 @@ public:
                                  int fromX = -1, int fromY = -1) const {
         const int ax = fromX >= 0 ? fromX : static_cast<int>(ag.x[id]);
         const int ay = fromY >= 0 ? fromY : static_cast<int>(ag.y[id]);
-        const int t = world.grid.nearest(ax, ay, type, maxRing);
+        // 个体视野是 tile 级硬上限：居民只知道附近资源，不再对整块据点半径全知。
+        const int t = world.grid.nearest(ax, ay, type, maxRing, visionRadius(id));
         return (t >= 0 && inColonyRange(id, t)) ? t : -1;
     }
     // 在 (x,y) 建立新殖民地；成功返回新 id，失败返回 -1（含规则校验、库存扣除与居民迁徙）
@@ -289,6 +343,25 @@ public:
     [[nodiscard]] std::vector<HistorySample> orderedHistory(int limit = 0) const;
 
     [[nodiscard]] float councilCooldown() const { return councilCd_; }
+    // 每据点独立库存：Colony::stock 是唯一真相；找不到据点时回退兼容镜像。
+    [[nodiscard]] Stockpile& colonyStock(int colonyId);
+    [[nodiscard]] const Stockpile& colonyStock(int colonyId) const;
+    [[nodiscard]] Stockpile& agentStock(int agentId) { return colonyStock(colonyOf(agentId)); }
+    [[nodiscard]] const Stockpile& agentStock(int agentId) const { return colonyStock(colonyOf(agentId)); }
+    // 个体视野：基础半径受夜间 / 天气 / 年龄 / 健康 / 信息共享修正，运行态推导不落盘
+    [[nodiscard]] int visionRadius(int agentId) const;
+    [[nodiscard]] float sharedVision(int agentId) const {
+        return (agentId >= 0 && agentId < static_cast<int>(sharedVis_.size())) ? sharedVis_[agentId] : 0.f;
+    }
+    // 个体 context（人格 + 记忆）：只读用于 API/诊断，写入统一走 rememberOutcome
+    [[nodiscard]] const AgentContext& agentContext(int agentId) const;
+    [[nodiscard]] uint8_t contextTrait(int agentId, int k) const;
+    // 决议生效时，对应行为的资源搜索半径放宽（评分与执行必须用同一口径）
+    [[nodiscard]] int decreeRadius(Beh b, int base) const;
+    // 各议题紧迫度（确定性，由库存/人口/房屋/心情推出）——提案与投票的公共基准
+    [[nodiscard]] std::array<float, static_cast<size_t>(Decree::COUNT)> decreeUrgency() const;
+    [[nodiscard]] float decreeAdherence() const;   // 当前人口对生效决议的遵守度 0..100
+    [[nodiscard]] std::string councilJson() const; // 会议纪要 + 当前决议诊断
     [[nodiscard]] float ageOf(int id) const { return ag.age[id]; }
     // 个体寿命上限：基础寿命 + 外观种子派生的小幅浮动（确定性）
     [[nodiscard]] float lifeSpanOf(int id) const {
@@ -300,7 +373,16 @@ public:
     [[nodiscard]] size_t freeSlotCount() const { return freeSlots_.size(); }
 
     void newWorld(uint64_t seed, int initialPop, int cap = AGENT_CAP_DEFAULT);
-    int spawnAgent(Vec2 pos);
+    // age >= 0 时为新生儿（年龄 0 起算、婴儿体质）；否则按初始世界口径随机年龄。
+    // colony >= 0 时把新生儿记入指定据点（生育发生在双亲所属据点，未必是当前聚焦据点）。
+    int spawnAgent(Vec2 pos, float age = -1.f, int colony = -1);
+
+    // ---------- 单位面积容人限制（承载量 / 局部密度） ----------
+    // 据点承载量 = 圆形活动面积 / 每人格数 + 本据点房屋加成；由每 tick 的统计缓存驱动。
+    [[nodiscard]] int colonyCapacity(int colonyId) const;
+    [[nodiscard]] int cachedColonyPop(int colonyId) const;   // O(1) 读每 tick 缓存
+    [[nodiscard]] float crowdOf(int colonyId) const;   // 拥挤超量比例，0 = 未超载
+    [[nodiscard]] int localCrowd(int x, int y) const;  // (2r+1)² 局部窗口内的活人数
     void tick();                    // 一个固定步长 SIM_DT
     void addLog(const std::string& s);
 
@@ -315,8 +397,18 @@ public:
     [[nodiscard]] const char* clockStr() const;
 
 private:
-    float natureAcc_ = 0, birthAcc_ = 0, decayAcc_ = 0, caravanAcc_ = 0;
+    float natureAcc_ = 0, decayAcc_ = 0, caravanAcc_ = 0;
+    // 每 tick 在 updateNeeds 的既有 O(cap) 遍历里刷新，供效用评分 / 生育 / HUD O(1) 读取
+    std::array<int, MAX_COLONIES> colonyPops_{}, colonyHuts_{}, colonyCaps_{};
+    std::array<float, MAX_COLONIES> colonyCrowd_{};
+    std::vector<float> localCrowd_;   // 局部拥挤度缓存（每 12 tick 错峰刷新，避免每人每帧扫桶）
     float councilCd_ = 0;           // 全局议事冷却（模拟秒）
+    // 议事 / 社交带来的短期「已知资源点」共享加成剩余秒（运行态，独立于 SoA 列，
+    // 不改存档代理记录长度；newWorld / spawn / load 时重置）。
+    std::vector<float> sharedVis_;
+    // 个体 context：每居民一份人格与记忆，完整随档持久化（CTX 段）
+    std::vector<AgentContext> ctx_;
+    void rememberOutcome(int id, bool success, int goalTile);
     // 最小 id 优先的空闲槽堆：spawnAgent 从 O(cap) 线性扫描降为 O(log n)，
     // 且保持与原实现一致的 id 分配顺序（确定性）。
     std::priority_queue<int, std::vector<int>, std::greater<int>> freeSlots_;
@@ -345,6 +437,7 @@ private:
     Task behFish(int id);
     Task behRest(int id);
     Task behDiscuss(int id);
+    Task behMate(int id);
 };
 
 } // namespace col

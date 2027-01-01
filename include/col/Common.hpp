@@ -36,6 +36,41 @@ inline constexpr float SPAWN_AGE_MIN = 1.f * DAY_LEN;    // 新居民初始年�
 inline constexpr float SPAWN_AGE_MAX = 13.f * DAY_LEN;
 inline constexpr float COUNCIL_COOLDOWN = 45.f;          // 全局议事冷却
 inline constexpr float DECREE_DURATION = 60.f;           // 议事决议有效期
+// 议事投票：长者票权 2、普通 1；加权票需过半才形成决议
+inline constexpr int COUNCIL_ELDER_VOTE_WEIGHT = 2;
+inline constexpr int COUNCIL_MIN_PARTICIPANTS = 2;       // 法定参与人数
+inline constexpr float COUNCIL_VOTE_QUORUM = 0.5f;       // 胜出需严格过半加权票
+inline constexpr int COUNCIL_HISTORY_CAPACITY = 24;      // 会议纪要环形上限（运行态，不进存档）
+// 决议只放大「本就可行」的行为，不越过需求/资源/地形门槛
+inline constexpr float DECREE_BOOST_MUL = 1.8f;
+inline constexpr float DECREE_BOOST_ADD = 0.06f;
+// 决议生效期间，居民对目标资源的搜索半径加成（评分与协程一致，避免「选中却找不到」）
+inline constexpr int DECREE_SEARCH_BONUS = 6;
+
+// ---------- 个体视野（切比雪夫半径，tile；运行态推导，不落盘） ----------
+// 居民只知道「自己视野内」的资源/饮水点，取代据点半径内的全知查询。
+inline constexpr int VISION_BASE = 9;
+inline constexpr int VISION_MIN = 4;
+inline constexpr int VISION_MAX = 16;
+inline constexpr float VISION_NIGHT_MUL = 0.70f;    // 夜间看不远
+inline constexpr float VISION_ELDER_MUL = 0.85f;    // 年长视力下降
+inline constexpr float VISION_HEALTH_MUL = 0.85f;   // 健康 < 50 时
+inline constexpr float VISION_WEATHER_MUL = 0.80f;  // 雾 / 雪 / 风暴
+inline constexpr int VISION_SHARE_BONUS = 3;        // 议事 / 社交信息共享加成
+inline constexpr float COUNCIL_SHARE_DURATION = 30.f;
+inline constexpr float SOCIAL_SHARE_DURATION = 18.f;
+
+// ---------- 个体 context：人格 + 记忆经验 ----------
+// 记忆随时间衰减，全部字段随档持久化；人格由出生种子派生，终身稳定。
+inline constexpr float CTX_KNOWN_DECAY = 180.f;    // 已知资源点记忆半衰尺度（模拟秒）
+inline constexpr float CTX_OUTCOME_DECAY = 90.f;   // 近期成败倾向衰减尺度
+inline constexpr float CTX_GOAL_AVOID = 20.f;      // 失败目标回避时长
+inline constexpr float CTX_TRAIT_EFFECT = 0.45f;  // 人格对效用评分的最大相对影响
+inline constexpr float CTX_MEMORY_EFFECT = 0.30f;  // 记忆/熟练度对效用评分的最大相对影响
+inline constexpr int CTX_KNOWN_VISION_BONUS = 1;   // 记得资源点时的视野加成
+inline constexpr uint32_t AGCTX_MAGIC = 0x54585443; // "CTXT"
+inline constexpr uint32_t AGCTX_VERSION = 1;
+inline constexpr size_t AGCTX_REC = 28;            // 固定长度紧凑记录（不含 padding）
 
 // ---------- 历史采样 / 动画 / 稳定性 ----------
 inline constexpr int HISTORY_SAMPLE_TICKS = 60;   // 每 60 tick（2 模拟秒）采一次样
@@ -55,6 +90,31 @@ inline constexpr int COLONY_FOOD_COST = 12;       // 建立新殖民地消耗的
 inline constexpr int COLONY_WOOD_COST = 8;
 inline constexpr int COLONY_STONE_COST = 4;
 inline constexpr int COLONY_SETTLERS = 18;        // 从原殖民地迁出的居民数
+
+// ---------- 单位面积容人限制 / 承载量 ----------
+// 据点是半径 COLONY_RADIUS 的圆，面积 πr²；每 COLONY_AREA_PER_PERSON 格面积容纳 1 人。
+// 小屋提供额外居住面积，让「建屋 — 承载量 — 人口」形成反馈环。
+inline constexpr float COLONY_AREA_PER_PERSON = 12.f;
+inline constexpr int HUT_CAPACITY_BONUS = 4;        // 每间小屋 +4 人
+inline constexpr int MIN_COLONY_CAPACITY = 8;
+inline constexpr int LOCAL_DENSITY_RADIUS = 2;      // 5×5 = 25 格的局部面积窗口
+inline constexpr int LOCAL_DENSITY_MAX = 6;         // 窗口内最多 6 人（0.24 人/格）
+inline constexpr float CROWD_MAX_PRESSURE = 1.5f;   // 拥挤超量钳位，避免初始大人口世界瞬间崩盘
+inline constexpr float CROWD_HEALTH_DRAIN = 0.90f;  // 拥挤疫病对健康的每秒衰减
+inline constexpr float CROWD_MOOD_PENALTY = 20.f;   // 拥挤对幸福目标的惩罚
+
+// ---------- 新增死亡因素 ----------
+inline constexpr float COLD_HEALTH_DRAIN = 1.10f;   // 失温：冬/雪/风暴 + 夜间 + 无屋
+inline constexpr float EXHAUST_HEALTH_DRAIN = 0.80f;// 过劳：疲劳 > 92 且未休息
+inline constexpr float EXHAUST_FATIGUE = 92.f;
+
+// ---------- 生育 ----------
+inline constexpr float FERTILE_AGE_MIN = 2.f * DAY_LEN;   // 成年（模拟秒）
+inline constexpr float FERTILE_AGE_MAX = 9.f * DAY_LEN;   // 老年之前
+inline constexpr float BIRTH_COOLDOWN = 90.f;             // 双亲生育冷却
+inline constexpr int BIRTH_FOOD_COST = 6;                 // 一次生育消耗的据点存粮
+inline constexpr float BIRTH_RISK = 0.06f;                // 难产概率（确定性哈希，不动 rng 流）
+inline constexpr int MATE_TICKS = 90;                     // 生育行为协程动作时长（tick）
 
 // ---------- 季节 / 天气 / 商队 ----------
 inline constexpr int SEASON_DAYS = 4;            // 每季天数（16 天 = 1 年，与寿命尺度对齐）

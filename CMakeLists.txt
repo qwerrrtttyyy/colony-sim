@@ -13,6 +13,7 @@ else()
   set(_COLONY_SDL_DEFAULT ON)
 endif()
 option(COLONY_BUILD_SDL "构建原生 SDL2 前端插件" ${_COLONY_SDL_DEFAULT})
+option(COLONY_BUILD_SDL3 "构建原生 SDL3 前端插件（需 SDL3 + SDL3_ttf）" OFF)
 option(COLONY_BUILD_TESTS "构建逻辑/协议回归测试" ON)
 option(COLONY_BUILD_DUMP "构建帧快照导出工具" ON)
 option(COLONY_BUILD_SERVER "构建 HTTP 后端（前后端结构）" ON)
@@ -33,6 +34,18 @@ if(COLONY_BUILD_SDL)
     frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp)
   target_include_directories(colony PRIVATE ${SDL2_INCLUDE_DIRS} ${SDL2_TTF_INCLUDE_DIRS})
   target_link_libraries(colony PRIVATE colony_core ${SDL2_LIBRARIES} ${SDL2_TTF_LIBRARIES})
+endif()
+
+# ---------- 原生 SDL3 前端（与 SDL2 插件并存，独立命名空间） ----------
+if(COLONY_BUILD_SDL3)
+  find_package(SDL3 3.4.0 REQUIRED CONFIG)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SDL3_TTF REQUIRED SDL3_ttf)
+  add_executable(colony_sdl3
+    frontends/sdl3/Art.cpp frontends/sdl3/Render.cpp
+    frontends/sdl3/SDLFrontend.cpp frontends/sdl3/main.cpp)
+  target_include_directories(colony_sdl3 PRIVATE ${SDL3_TTF_INCLUDE_DIRS})
+  target_link_libraries(colony_sdl3 PRIVATE colony_core SDL3::SDL3 ${SDL3_TTF_LIBRARIES})
 endif()
 
 if(COLONY_BUILD_TESTS)

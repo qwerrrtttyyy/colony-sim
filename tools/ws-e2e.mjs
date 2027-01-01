@@ -102,6 +102,13 @@ check('后续帧走差分（tiles/sprites 为 null）', dfs.length >= 5 && kfs.l
   && dfs.every(f => f.tiles === null && f.sprites === null
     && typeof f.tdelta === 'string' && typeof f.sdelta === 'string'));
 check('降频字段存在（meta/dots/log 可为 null）', 'meta' in f0 && 'dots' in f0 && 'log' in f0);
+// 会议纪要走 1Hz stats 通道：关键帧必带，普通差分帧为 null（由前端沿用上一份）
+check('关键帧必带会议纪要通道', frames[0].council && typeof frames[0].council === 'object'
+  && Array.isArray(frames[0].council.records) && frames[0].council.capacity > 0
+  && Array.isArray(frames[0].council.votes) && frames[0].council.votes.length === 6
+  && frames[0].council.votes.reduce((a, b) => a + b, 0) === frames[0].council.voters);
+check('纪要通道按 stats 周期降频', dfs.some(f => f.council === null)
+  && dfs.filter(f => f.council === null).length > dfs.length / 2);
 const kfSize = kfs.length ? JSON.stringify(kfs[0]).length : 0;
 const dfSize = dfs.reduce((s, f) => s + JSON.stringify(f).length, 0) / Math.max(1, dfs.length);
 check('差分帧显著小于关键帧', dfSize < kfSize / 2);
@@ -119,6 +126,8 @@ const composed = src.frame();
 check('关键帧 + 连续差分合成成功', composed !== null && src.seq === f0.seq);
 check('合成帧形状完整', composed && composed.meta && composed.view && composed.tiles
   && Array.isArray(composed.sprites) && Array.isArray(composed.dots) && Array.isArray(composed.log));
+check('连续差分期合成帧始终持有会议纪要', composed.council
+  && Array.isArray(composed.council.records) && composed.council.capacity > 0);
 check('合成帧瓦片与视口等长', ['biome','elev','res','ripe','building']
   .every(k => decodeB64(composed.tiles[k]).length === composed.view.w * composed.view.h));
 check('精灵已解码为 7 元数组', composed.sprites.length > 0
@@ -133,7 +142,7 @@ let threw = null;
 try { r.render(composed); } catch (e) { threw = e; }
 check('Canvas 渲染合成帧无异常', threw === null);
 if (threw) console.error(threw);
-check('渲染产生绘制调用', ctx.calls.fillRect > 100 && ctx.calls.fill > 100 && ctx.calls.putImageData === 1);
+check('渲染产生绘制调用且不含 UI 位图', ctx.calls.fillRect > 100 && ctx.calls.fill > 100 && ctx.calls.putImageData === 0);
 console.log(`      [fillRect=${ctx.calls.fillRect} fill=${ctx.calls.fill} fillText=${ctx.calls.fillText}]`);
 
 // ---------- 4) 命令上行生效 ----------
@@ -171,9 +180,12 @@ A.send({ type: CMD.Pan, a: 1e30, b: 0 });
 A.send({ type: CMD.Tick, i: 999999 });
 A.send({ type: CMD.NewWorld });
 A.send({ type: 999 });
+A.send({ type: 1e30, i: 1e30, a: 1e30 });
 await sleep(250);
 const invalid = A.errors.filter(e => e.code === 'invalid_command');
 check('非法命令被 WS 拒绝并回 error', invalid.length >= 5);
+check('超大数值命令被拒且连接未断', A.errors.some(e => e.code === 'invalid_command')
+  && A.frames[A.frames.length - 1].seq > f0.seq);
 console.log(`      [invalid_command × ${invalid.length}]`);
 const tickBefore = (await get('/api/health')).tick;
 await sleep(150);
@@ -186,9 +198,11 @@ limited = A.errors.some(e => e.code === 'rate_limit');
 check('WS 命令速率限制生效', limited);
 
 // ---------- 6b) resync：丢帧后拉回关键帧 ----------
+const seqBeforeResync = A.frames[A.frames.length - 1].seq;
 A.send({ resync: 1 });
 const ack = await A.waitFor(d => d.type === 'resync_ack', 3000);
-const kf2 = await A.waitFor(d => d.type === 'frame' && d.kf === 1 && d.seq > f0.seq, 4000);
+// 必须锁定 resync 之后到达的关键帧：waitFor 会复用历史消息，视口变化也产生过关键帧
+const kf2 = await A.waitFor(d => d.type === 'frame' && d.kf === 1 && d.seq > seqBeforeResync, 4000);
 check('resync 收到确认与新关键帧', ack && kf2.kf === 1);
 check('新关键帧恢复完整通道', ['res','ripe','building'].every(k => k in kf2.tiles)
   && typeof kf2.sprites === 'string' && kf2.sprites.length > 0);
@@ -198,6 +212,18 @@ src2.minimapB64 = hs.minimap; src2.worldW = hs.world.w; src2.worldH = hs.world.h
 src2.constants = hs.constants; src2.sid = hello.sid;
 src2.merge(kf2);
 check('resync 后合成帧可立即重建', src2.frame() && src2.frame().sprites.length > 0);
+check('resync 关键帧立即恢复会议纪要', kf2.council && typeof kf2.council === 'object'
+  && Array.isArray(kf2.council.records)
+  && src2.frame().council && src2.frame().council.capacity === kf2.council.capacity
+  && src2.frame().council.records.length === kf2.council.records.length);
+check('重连后 meta 携带遵守度与票型', typeof kf2.meta.decreeAdherence === 'number'
+  && kf2.meta.decreeAdherence >= 0 && kf2.meta.decreeAdherence <= 100
+  && Number.isInteger(kf2.meta.decreeVoters)
+  && Number.isInteger(kf2.meta.decreeWinnerVotes)
+  && Number.isInteger(kf2.meta.decreeReason));
+check('关键帧 meta 聚合个体 context', typeof kf2.meta.avgKnown === 'number'
+  && kf2.meta.avgKnown >= 0 && kf2.meta.avgKnown <= 1
+  && typeof kf2.meta.avgExperience === 'number');
 
 // 管理员命令仍需 HTTP token
 const noTok = await post('/api/admin', { type: CMD.Pause });

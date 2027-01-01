@@ -29,7 +29,7 @@
             if (f.sprites[i].key < f.sprites[i - 1].key) sorted = false;
         CHECK("精灵已按深度键排序", sorted);
         CHECK("小地图为 128×128", f.minimap.size() == 128 * 128);
-        CHECK("元数据与统计一致", f.pop == s.stats.pop && f.food == s.world.stock.food
+        CHECK("元数据与统计一致", f.pop == s.stats.pop && f.food == s.colonyStock(s.world.activeColony).food
               && f.day == s.day && f.huts == s.hutCount);
         CHECK("昼夜遮罩在 [0,1]", f.nightAlpha >= 0.f && f.nightAlpha <= 1.f);
 

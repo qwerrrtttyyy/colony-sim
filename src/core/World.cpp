@@ -207,13 +207,14 @@ void World::generate(uint64_t seed_) {
     const auto cores = makeCores(rCores);
 
     // ---- 1~3：连续高程场（域扭曲 + 多板块 + 山脊） ----
-    std::vector<float> e(N), wet(N), temp(N);
+    std::vector<float> e(N), wet(N), temp(N), warpXv(N), warpYv(N);
     for (int y = 0; y < WORLD_H; ++y) {
         for (int x = 0; x < WORLD_W; ++x) {
             const int i = tileIdx(x, y);
             // 域扭曲：低频偏移采样坐标，海岸线与山褶不再圆滑
             const float wx = warpX(nWarp, x, y);
             const float wy = warpY(nWarp2, x, y);
+            warpXv[i] = wx; warpYv[i] = wy;   // 湿度场复用，省掉每格两次 3-octave warp
             const float coast = coreField(cores, wx, wy);
             const float edge = 1.f - smooth01(0.72f, 1.06f,
                 std::sqrt(std::pow((x - 128.f) / 128.f, 2.f) + std::pow((y - 128.f) / 128.f, 2.f)));
@@ -292,8 +293,8 @@ void World::generate(uint64_t seed_) {
     for (int y = 0; y < WORLD_H; ++y) {
         for (int x = 0; x < WORLD_W; ++x) {
             const int i = tileIdx(x, y);
-            const float m = nMoist.fbm(warpX(nWarp, x, y) / 48.f + 31.f,
-                                       warpY(nWarp2, x, y) / 48.f - 17.f, 4) * 0.5f + 0.5f;
+            const float m = nMoist.fbm(warpXv[i] / 48.f + 31.f,
+                                       warpYv[i] / 48.f - 17.f, 4) * 0.5f + 0.5f;
             const float coast = 0.20f * std::exp(-distW[i] / 9.f);          // 临水湿润
             const float upwind = (x >= 8) ? e[tileIdx(x - 8, y)] : e[i];    // 盛行西风
             const float shadow = smooth01(0.02f, 0.16f, upwind - e[i]);      // 背风雨影
@@ -390,8 +391,9 @@ void World::generate(uint64_t seed_) {
         int best = -1, bestSize = 0;
         for (size_t i = 0; i < sizes.size(); ++i)
             if (sizes[i] > bestSize) { bestSize = sizes[i]; best = static_cast<int>(i); }
-        std::vector<uint8_t> reach(N, 0);
+        reach.assign(N, 0);
         for (int i = 0; i < N; ++i) reach[i] = (label[i] == best) ? 1 : 0;
+        reachDirty = false;
         findCamp(&reach);
         uint32_t sunk = 0;
         for (int i = 0; i < N; ++i) {
@@ -476,6 +478,9 @@ void World::generate(uint64_t seed_) {
     (void)land;   // landFraction 已含沉岛后的实际陆地
 
     rebuildGrid();
+    // findCamp 直接写 building（不经 setBuilding），生成期开头 rebuild 的是空索引；
+    // 不补这一句，开局主篝火永远进不了 buildings.collectRect，帧里少一枚火堆。
+    buildings.rebuild(building);
     drink.rebuild(*this);
 }
 
@@ -537,6 +542,42 @@ void World::ensureMainColony() {
     std::snprintf(main.name, sizeof(main.name), "初垦营地");
     colonies.push_back(main);
     terrain.colonyCount = 1;
+    rebuildColonyIndex();
+}
+
+void World::rebuildColonyIndex() {
+    colonyIndex_.fill(-1);
+    for (size_t k = 0; k < colonies.size(); ++k) {
+        const int id = colonies[k].id;
+        if (id >= 0 && id < MAX_COLONIES && colonyIndex_[id] < 0)
+            colonyIndex_[id] = static_cast<int>(k);
+    }
+}
+
+// 从当前营地单源 BFS 重建连通陆掩码。语义与生成期「最大连通域」一致：
+// 沉岛后除该陆块外的可通行格都已变水，且建屋可能切断局部通路，故 Hut 增删会置脏。
+void World::ensureReach() {
+    const size_t N = static_cast<size_t>(WORLD_W) * WORLD_H;
+    if (!reachDirty && reach.size() == N) return;
+    reach.assign(N, 0);
+    reachDirty = false;
+    const int sx = std::clamp(static_cast<int>(camp.x), 0, WORLD_W - 1);
+    const int sy = std::clamp(static_cast<int>(camp.y), 0, WORLD_H - 1);
+    const int s = tileIdx(sx, sy);
+    if (!walkable(sx, sy)) return;
+    std::vector<int> q;
+    q.reserve(4096);
+    reach[s] = 1; q.push_back(s);
+    for (size_t h = 0; h < q.size(); ++h) {
+        const int u = q[h], ux = u % WORLD_W, uy = u / WORLD_W;
+        for (auto [dx, dy] : std::array<std::pair<int, int>, 4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+            const int nx = ux + dx, ny = uy + dy;
+            if (!inWorld(nx, ny)) continue;
+            const int v = tileIdx(nx, ny);
+            if (reach[v] || !stepOk(ux, uy, nx, ny)) continue;
+            reach[v] = 1; q.push_back(v);
+        }
+    }
 }
 
 // ---------- 资源索引 ----------
@@ -556,10 +597,12 @@ void ResGrid::remove(int tile, Res type) {
 void ResGrid::add(int tile, Res type) {
     cells_[(tile / WORLD_W / CELL) * CW + (tile % WORLD_W / CELL)][bucket(type)].push_back(tile);
 }
-int ResGrid::nearest(int tx, int ty, Res type, int maxRing) const {
+int ResGrid::nearest(int tx, int ty, Res type, int maxRing, int maxTileR) const {
     const int cx = tx / CELL, cy = ty / CELL;
+    // 个体视野是 tile 半径，桶环上界按它收紧，避免白扫上百格外的桶
+    const int limit = (maxTileR >= 0) ? std::min(maxRing, maxTileR / CELL + 1) : maxRing;
     int best = -1; float bestD = 1e30f;
-    for (int ring = 0; ring <= maxRing; ++ring) {
+    for (int ring = 0; ring <= limit; ++ring) {
         for (int dy = -ring; dy <= ring; ++dy) {
             for (int dx = -ring; dx <= ring; ++dx) {
                 if (std::max(std::abs(dx), std::abs(dy)) != ring) continue;
@@ -570,7 +613,10 @@ int ResGrid::nearest(int tx, int ty, Res type, int maxRing) const {
                 const int bdy = std::max(0, std::max(gy * CELL - ty, ty - ((gy + 1) * CELL - 1)));
                 if (best >= 0 && static_cast<float>(bdx * bdx + bdy * bdy) >= bestD) continue;
                 for (int t : cells_[gy * CW + gx][bucket(type)]) {
-                    const float d = dist2({static_cast<float>(t % WORLD_W), static_cast<float>(t / WORLD_W)},
+                    const int px = t % WORLD_W, py = t / WORLD_W;
+                    if (maxTileR >= 0
+                        && std::max(std::abs(px - tx), std::abs(py - ty)) > maxTileR) continue;
+                    const float d = dist2({static_cast<float>(px), static_cast<float>(py)},
                                           {static_cast<float>(tx), static_cast<float>(ty)});
                     if (d < bestD) { bestD = d; best = t; }
                 }
@@ -658,6 +704,10 @@ void World::setRes(int tile, Res r) {
 }
 void World::setBuilding(int tile, Building b, int owner) {
     const bool was = building[tile] != 0;
+    // 只有小屋阻挡通行（stepOk → walkable），篝火不阻挡；
+    // 仅 Hut 增删才让可达性缓存失效，避免建城时无谓重建全图连通域。
+    if (building[tile] == static_cast<uint8_t>(Building::Hut)
+        || b == Building::Hut) reachDirty = true;
     building[tile] = static_cast<uint8_t>(b);
     hutOwner[tile] = static_cast<int16_t>(owner);
     if (b != Building::None) buildings.add(tile);
@@ -762,6 +812,8 @@ bool World::loadFromBytes(std::span<const uint8_t> data, float& simTime, int& da
     buildings.rebuild(building);
     drink.rebuild(*this);
     ensureMainColony();     // 旧版存档没有殖民地段：以 camp 为主殖民地
+    rebuildColonyIndex();
+    reachDirty = true;      // 载入后地形/建筑已变，下次建城前重建连通掩码
     terrain.genVersion = 2;
     return true;
 }

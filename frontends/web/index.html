@@ -2,52 +2,217 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>殖民地模拟 v0.0.1.alpha.1 · 浏览器前端</title>
-<meta name="theme-color" content="#121622">
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: #0b0e17; color: #e7e9f0;
-         font: 14px "WenQuanYi Micro Hei", "Microsoft YaHei", system-ui, sans-serif; }
-  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-           padding: 8px 12px; background: #121622; border-bottom: 1px solid #262b3a; }
-  header h1 { font-size: 15px; margin: 0 12px 0 0; color: #ffe678; }
-  select, button { background: #1d2231; color: #dfe2ec; border: 1px solid #3a4154;
-                   border-radius: 5px; padding: 5px 10px; font: inherit; cursor: pointer; }
-  button:hover, select:hover { border-color: #6d7896; }
-  #status { margin-left: auto; font-size: 12px; color: #9aa1b5; }
-  main { padding: 0; }
-  #view { display: block; width: 100vw; height: calc(100vh - 53px);
-          height: calc(100dvh - 53px); background: #0c101c;
-          image-rendering: pixelated; cursor: crosshair;
-          touch-action: none; -webkit-user-select: none; user-select: none; }
-  @media (max-width: 560px) {
-    header { gap: 6px; padding: 6px 8px; }
-    header h1 { font-size: 13px; margin-right: 4px; }
-    select, button { padding: 4px 7px; font-size: 12px; }
-    #status { width: 100%; margin-left: 0; }
-  }
-  footer { position: fixed; bottom: 6px; left: 12px; font-size: 11px; color: #6d7488; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>拓荒纪元 · 殖民地模拟</title>
+<meta name="theme-color" content="#070b14">
+<meta name="description" content="等距像素殖民地模拟 · 实时人群推演">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="ui.css">
 </head>
 <body>
-<header>
-  <h1>殖民地模拟 · 插件化前端</h1>
-  <select id="source" title="帧源插件"></select>
-  <button id="pause">暂停</button>
-  <button id="zoomOut">－</button>
-  <button id="zoomIn">＋</button>
-  <button id="help">帮助</button>
-  <button id="debug">调试</button>
-  <button id="charts">统计图</button>
-  <button id="found" title="点地图选址，在全局大陆上开辟新殖民地">建据点</button>
-  <button id="focus" title="依次聚焦各殖民地">切据点</button>
-  <span id="status">初始化中…</span>
-</header>
-<main><canvas id="view"></canvas></main>
-<footer><span id="ver">v0.0.1.alpha.1</span> · 拖拽平移 · 点按选人 · 双指/滚轮缩放 · 建据点后点地图选址 · H 帮助 · F3 调试 · G 统计图</footer>
-<!-- 前后端结构：帧来自 WebSocket /ws（HTTP /api/frame 为回退），无浏览器内核心 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <g id="i-people"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2"/><circle cx="17" cy="9" r="2.4"/><path d="M16 14a5 5 0 0 1 5 5v1"/></g>
+    <g id="i-food"><path d="M12 21c-5 0-8-3-8-7 0-3 2-5 4-6 0 3 1 5 3 6 0-5 1-9 4-11 1 4 2 7 2 10 0 5-2 8-5 8z"/><path d="M12 21v-7"/></g>
+    <g id="i-wood"><path d="M12 3 5 12h4l-4 6h14l-4-6h4L12 3z"/><path d="M12 18v3"/></g>
+    <g id="i-stone"><path d="m4 16 3-8 7-3 6 4-2 8-9 2-5-3z"/><path d="m7 8 5 4 8-1M12 12l2 7"/></g>
+    <g id="i-happy"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/><path d="M9 9h.01M15 9h.01"/></g>
+    <g id="i-mark"><path d="M12 2 4 6v6c0 5 3.5 8.5 8 10 4.5-1.5 8-5 8-10V6l-8-4z"/><path d="m9 12 2 2 4-4"/></g>
+    <g id="i-help"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7"/><path d="M12 17h.01"/></g>
+    <g id="i-debug"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></g>
+    <g id="i-charts"><path d="M4 20V4M4 20h16"/><path d="m7 15 4-5 3 3 5-7"/></g>
+    <g id="i-source"><path d="M8 3v6M16 3v6M6 9h12v3a6 6 0 0 1-12 0V9z"/><path d="M12 18v3"/></g>
+    <g id="i-pause"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></g>
+    <g id="i-play"><path d="M7 4v16l13-8z"/></g>
+    <g id="i-minus"><path d="M5 12h14"/></g>
+    <g id="i-plus"><path d="M12 5v14M5 12h14"/></g>
+    <g id="i-flag"><path d="M5 21V4M5 5h12l-2 4 2 4H5"/></g>
+    <g id="i-switch"><path d="M4 8h14l-3-3M20 16H6l3 3"/></g>
+    <g id="i-follow"><circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="1.5"/></g>
+    <g id="i-save"><path d="M5 3h12l3 3v15H4V3z"/><path d="M8 3v6h8V3M8 15h8v6H8z"/></g>
+    <g id="i-load"><path d="M4 5h6l2 2h8v12H4z"/><path d="M12 17V9m-3 3 3-3 3 3"/></g>
+    <g id="i-new"><path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 5v6h-6"/></g>
+    <g id="i-close"><path d="M6 6l12 12M18 6 6 18"/></g>
+    <g id="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></g>
+    <g id="i-cloud"><path d="M7 18h11a4 4 0 0 0 0-8 6 6 0 0 0-11.6-1.5A3.5 3.5 0 0 0 7 18z"/></g>
+    <g id="i-map"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3z"/><path d="M9 3v15M15 6v15"/></g>
+    <g id="i-council"><path d="M4 19h16M6 19V9m6 10V5m6 14v-7"/><circle cx="12" cy="4" r="1.5"/></g>
+    <g id="i-clock"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g>
+  </defs>
+</svg>
+
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-mark"/></svg></span>
+      <span class="brand-text"><b>拓荒纪元</b><small>COLONY SIMULATION</small></span>
+      <span class="chip version" id="ver">v—</span>
+    </div>
+
+    <div class="resources" id="resources">
+      <div class="res" style="--c:#6ee0c0;--tint:rgba(110,224,192,.12)"><span class="res-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-people"/></svg></span><span class="res-val" data-k="pop">—</span><span class="res-label">人口</span></div>
+      <div class="res" style="--c:#ffc861;--tint:rgba(255,200,97,.12)"><span class="res-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-food"/></svg></span><span class="res-val" data-k="food">—</span><span class="res-label">粮食</span></div>
+      <div class="res" style="--c:#7fdca0;--tint:rgba(127,220,160,.12)"><span class="res-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-wood"/></svg></span><span class="res-val" data-k="wood">—</span><span class="res-label">木材</span></div>
+      <div class="res" style="--c:#a9b8d8;--tint:rgba(169,184,216,.12)"><span class="res-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-stone"/></svg></span><span class="res-val" data-k="stone">—</span><span class="res-label">石料</span></div>
+      <div class="res" style="--c:#b9a4ff;--tint:rgba(185,164,255,.12)"><span class="res-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-happy"/></svg></span><span class="res-val" data-k="happy">—</span><span class="res-label">幸福</span></div>
+    </div>
+
+    <div class="top-actions">
+      <span class="conn wait" id="conn"><i></i><span>连接中</span></span>
+      <button class="icon-btn" data-action="help" title="帮助 · H" aria-label="帮助"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-help"/></svg></button>
+      <button class="icon-btn" data-action="debug" title="调试 · F3" aria-label="调试"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-debug"/></svg></button>
+      <button class="icon-btn" data-action="charts" title="统计图 · G" aria-label="统计图"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-charts"/></svg></button>
+      <div class="source-wrap">
+        <button class="icon-btn" id="sourceBtn" title="帧源" aria-label="帧源" aria-haspopup="true" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-source"/></svg></button>
+        <div class="source-menu" id="sourceMenu" hidden>
+          <h4>数据源 / FRAME SOURCE</h4>
+          <div id="sourceItems"></div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="stage" id="stage">
+    <canvas id="view"></canvas>
+    <div class="vignette" id="vignette"></div>
+
+    <aside class="rail rail-left" id="rail">
+      <section class="card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-clock"/></svg>纪元日历<span class="tag" id="speedTag">×1</span></div>
+        <div class="card-body">
+          <div class="day-top"><span class="day-num" id="dayNum">1<small>天</small></span><span class="clock" id="clock">00:00</span></div>
+          <div class="day-meta"><span id="phaseName">白天</span><span id="elapsed">已运行 0.0 天</span></div>
+          <div class="day-bar"><i class="day-cursor" id="dayCursor" style="left:0%"></i></div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-council"/></svg>议事厅<span class="tag" id="meetTag">0 次</span></div>
+        <div class="card-body">
+          <div class="decree-title"><i class="orb" id="decreeOrb"></i><span id="decreeName">无决议</span></div>
+          <div class="decree-sub" id="decreeSub">等待居民聚集商量</div>
+          <div class="track"><i id="decreeTrack" style="width:0%"></i></div>
+          <div class="mini-stats">
+            <span>遵守 <b id="adherence">0%</b></span><span>票 <b id="votes">0/0</b></span>
+            <span>长者 <b id="elders">0</b></span><span>共享 <b id="shared">0</b> 处</span>
+          </div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-flag"/></svg>当前据点<span class="tag" id="colonyCount">1/24</span></div>
+        <div class="card-body">
+          <div class="colony-name"><i class="flag" id="colonyFlag"></i><span id="colonyName">—</span></div>
+          <div class="kv"><span>人口 <b id="cPop">0</b></span><span>粮 <b id="cFood">0</b></span><span>木 <b id="cWood">0</b></span><span>石 <b id="cStone">0</b></span><span>半径 <b id="cRadius">22</b></span><span>承载 <b id="cCarrying">—</b></span><span>拥挤 <b id="cCrowd">0%</b></span></div>
+          <div class="colony-list" id="colonyList"></div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-cloud"/></svg>天候与商路</div>
+        <div class="card-body">
+          <div class="climate-line"><span class="wicon">◈</span><span id="climateMain">第1年 春季 · 晴</span></div>
+          <div class="climate-sub" id="climateSub">在途商队 0 · 成交 0</div>
+        </div>
+      </section>
+    </aside>
+
+    <aside class="rail rail-right">
+      <section class="card minimap-card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-map"/></svg>大陆地图<span class="tag">256²</span></div>
+        <div class="card-body"><canvas id="minimap" width="128" height="128"></canvas><div class="mm-legend"><i></i>当前据点 · 白框为视野</div></div>
+      </section>
+    </aside>
+
+    <section class="inspector card" id="inspector" hidden>
+      <div class="ins-head">
+        <div class="avatar" id="insAvatar">☺</div>
+        <div class="ins-id"><b id="insTitle">居民</b><span id="insSub">—</span></div>
+        <span class="beh-chip" id="insBeh">—</span>
+      </div>
+      <div class="ins-body">
+        <div id="insNeeds"></div>
+        <div class="ins-divider"></div>
+        <div class="ins-label">出生人格 · PERSONALITY</div>
+        <div class="traits" id="insTraits"><span class="trait">载入中…</span></div>
+        <div class="ins-ctx" id="insCtx"></div>
+      </div>
+      <div class="ins-foot"><span>F 跟随 · Esc 取消选择</span><span id="insLog"></span></div>
+    </section>
+
+    <div class="log-feed" id="logFeed"></div>
+    <div class="placing-hint" id="placingHint" hidden><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><use href="#i-flag"/></svg>选址模式 · 点击地图开辟新据点</div>
+    <div class="toast" id="toast" hidden></div>
+  </div>
+
+  <nav class="dock" id="dock">
+    <div class="dock-group">
+      <button class="dock-btn primary" data-action="pause" id="pauseBtn" title="暂停 / 继续 · 空格"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-pause"/></svg><span id="pauseLabel">暂停</span></button>
+      <button class="dock-btn" data-action="zoomOut" title="缩小 · -"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><use href="#i-minus"/></svg><span>缩小</span></button>
+      <button class="dock-btn" data-action="zoomIn" title="放大 · +"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><use href="#i-plus"/></svg><span>放大</span></button>
+    </div>
+    <div class="dock-sep"></div>
+    <div class="dock-group">
+      <div class="segmented" id="speedSeg" title="模拟速度">
+        <button data-speed="1" class="on">×1</button><button data-speed="2">×2</button><button data-speed="4">×4</button>
+      </div>
+    </div>
+    <div class="dock-sep"></div>
+    <div class="dock-group">
+      <button class="dock-btn" data-action="found" id="foundBtn" title="点地图选址，开辟新殖民地"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-flag"/></svg><span>建据点</span></button>
+      <button class="dock-btn" data-action="focus" title="依次聚焦各殖民地"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-switch"/></svg><span>切据点</span></button>
+      <button class="dock-btn" data-action="follow" title="跟随选中居民 · F"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-follow"/></svg><span>跟随</span></button>
+      <button class="dock-btn" data-action="save" title="保存 · F5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-save"/></svg><span>存档</span></button>
+      <button class="dock-btn" data-action="load" title="载入 · F9"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-load"/></svg><span>读档</span></button>
+      <button class="dock-btn" data-action="new" title="新世界 · N"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-new"/></svg><span>新世界</span></button>
+    </div>
+  </nav>
+
+  <div class="drawer-root" id="drawerRoot" hidden>
+    <div class="drawer-backdrop" data-action="closeDrawer"></div>
+    <section class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <header class="drawer-head">
+        <h2 id="drawerTitle">操作指南</h2><span class="sub" id="drawerSub"></span>
+        <button class="close-btn" data-action="closeDrawer" aria-label="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="drawer-body" id="drawerBody">
+        <div id="paneHelp" hidden>
+          <div class="help-grid">
+            <div class="help-block"><h3>移动与视角</h3>
+              <div class="help-row"><kbd>WASD</kbd><kbd>↑↓←→</kbd> 平移视角</div>
+              <div class="help-row"><kbd>拖拽</kbd> 平移 · <kbd>点按</kbd> 选居民</div>
+              <div class="help-row"><kbd>+</kbd><kbd>-</kbd><kbd>滚轮</kbd> 缩放</div>
+              <div class="help-row"><kbd>双指</kbd> 捏合缩放（触屏）</div>
+            </div>
+            <div class="help-block"><h3>世界与节奏</h3>
+              <div class="help-row"><kbd>空格</kbd> 暂停 / 继续</div>
+              <div class="help-row"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 模拟速度</div>
+              <div class="help-row"><kbd>F5</kbd> 存档 · <kbd>F9</kbd> 读档</div>
+              <div class="help-row"><kbd>N</kbd> 重开新世界</div>
+            </div>
+            <div class="help-block"><h3>观察与诊断</h3>
+              <div class="help-row"><kbd>F</kbd> 跟随 · <kbd>Esc</kbd> 取消</div>
+              <div class="help-row"><kbd>G</kbd><kbd>F2</kbd> 统计图</div>
+              <div class="help-row"><kbd>F3</kbd> 调试面板</div>
+              <div class="help-row"><kbd>F12</kbd> 保存画面截图</div>
+            </div>
+            <div class="help-block"><h3>据点与扩张</h3>
+              <div class="help-row"><kbd>建据点</kbd> 后点地图选址</div>
+              <div class="help-row"><kbd>切据点</kbd> 轮换聚焦点</div>
+              <div class="help-row">小地图彩块 = 各据点旗帜</div>
+              <div class="help-row">商队以粮换回木石</div>
+              <div class="help-row">建屋提高单位面积承载量</div>
+              <div class="help-row">超载会压抑幸福并滋生疫病</div>
+            </div>
+          </div>
+          <div class="help-note">
+            每位居民有饥饿、口渴、疲劳、健康、幸福五项需求，由效用 AI 在 15 种行为间取舍。他们有各自的出生人格与记忆：谨慎者夜间少游荡，勤勉者更常劳作，好社交者爱与邻居议事；议事与闲聊还会互相共享已知资源点。16 天为一年，四季轮转，雨雪风暴会拖慢行程、影响心情与作物生长，无屋者夜间可能失温。成年居民在有房、粮足且不拥挤时会主动生育，婴儿 0 岁起算、需长大成人；拥挤、失温、过劳与难产都是新的死因。后端开放 /api/* 只读查询接口，清单见 /api/openapi.json。
+          </div>
+        </div>
+        <div id="paneDebug" hidden><div id="debugGrid"></div></div>
+        <div id="paneCharts" hidden><canvas id="chartsCanvas" width="720" height="500"></canvas></div>
+      </div>
+    </section>
+  </div>
+</div>
+
 <script type="module" src="app.js"></script>
 </body>
 </html>

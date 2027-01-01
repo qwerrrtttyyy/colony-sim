@@ -3,163 +3,163 @@
 //
 // 数据源为帧里的 history 通道：核心侧按 HISTORY_SAMPLE_TICKS 采样，
 // 离线快照、HTTP 轮询、WebSocket 差分帧走同一份实现。
+// 画布背景与标题由 DOM 抽屉提供，这里只画卡片式子图。
 // ============================================================
 
-const FONT = (p) => `${p}px "WenQuanYi Micro Hei", "Microsoft YaHei", sans-serif`;
-const COLORS = {
-  grid: 'rgba(160,170,195,.16)', axis: '#8c93a8', text: '#d8dce8', dim: '#9aa1b5',
-  pop: '#6fd3a0', elder: '#e8c46a', hut: '#8fa8e8',
-  food: '#e69632', wood: '#5ac85a', stone: '#a0a8c0',
-  happy: '#f0c83c', bar: '#6aa8e0'
+const FONT = (p, w = 400) => `${w} ${p}px "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif`;
+const C = {
+  grid: 'rgba(160,178,214,.10)', axis: '#7c8aa6', text: '#e4ebfa', dim: '#8d9cba',
+  title: '#ffc861', card: 'rgba(255,255,255,.028)', edge: 'rgba(148,178,226,.13)',
+  pop: '#6ee0c0', elder: '#e8c46a', hut: '#8fa8e8',
+  food: '#ffc861', wood: '#7fdca0', stone: '#a9b8d8',
+  happy: '#b9a4ff', bar: '#6aa8e0'
 };
 const BEH_NAMES = ['发呆', '闲逛', '采果', '吃粮', '饮水', '露宿', '回屋', '社交',
-                   '伐木', '采石', '建屋', '钓鱼', '养伤', '议事'];
+                   '伐木', '采石', '建屋', '钓鱼', '养伤', '议事', '生育'];
 
-function panel(ctx, x, y, w, h, title) {
-  ctx.fillStyle = 'rgba(18,22,34,.92)';
-  ctx.fillRect(x, y, w, h);
-  ctx.strokeStyle = '#3a4154';
-  ctx.strokeRect(x, y, w, h);
-  ctx.font = FONT(11);
-  ctx.fillStyle = '#ffe678';
-  ctx.fillText(title, x + 10, y + 16);
+// 全部绘图 API 都提供无头 mock ctx 的降级路径：离线回归仍能覆盖绘制分支
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) { ctx.roundRect(x, y, w, h, r); return; }
+  if (ctx.rect) { ctx.rect(x, y, w, h); return; }
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.lineTo(x + w, y + r); ctx.lineTo(x + w, y + h - r);
+  ctx.lineTo(x + w - r, y + h); ctx.lineTo(x + r, y + h);
+  ctx.lineTo(x, y + h - r); ctx.lineTo(x, y + r);
+  ctx.closePath();
+}
+function areaFill(ctx, y0, y1, color) {
+  if (!ctx.createLinearGradient) return color + '22';
+  const g = ctx.createLinearGradient(0, y0, 0, y1);
+  g.addColorStop(0, color + '38'); g.addColorStop(1, color + '00');
+  return g;
+}
+function dot(ctx, x, y, r, color) {
+  ctx.fillStyle = color;
+  if (ctx.arc) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+  else if (ctx.fillRect) ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function card(ctx, x, y, w, h, title) {
+  roundRect(ctx, x, y, w, h, 11);
+  ctx.fillStyle = C.card; ctx.fill();
+  ctx.strokeStyle = C.edge; ctx.lineWidth = 1; ctx.stroke();
+  ctx.font = FONT(11, 600);
+  ctx.fillStyle = C.title;
+  ctx.fillText(title, x + 13, y + 20);
 }
 
-function series(ctx, x, y, w, h, samples, defs, opt = {}) {
-  const px = x + 34, py = y + 22, pw = w - 46, ph = h - 40;
-  if (opt.title) {
-    ctx.font = FONT(11);
-    ctx.fillStyle = '#ffe678';
-    ctx.fillText(opt.title, px, y + 16);
-  }
-  ctx.strokeStyle = COLORS.grid;
-  ctx.lineWidth = 1;
+function series(ctx, x, y, w, h, samples, defs, title, opt = {}) {
+  card(ctx, x, y, w, h, title);
+  const px = x + 38, py = y + 32, pw = w - 52, ph = h - 62;
+  ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
   for (let k = 0; k <= 4; k++) {
     const gy = py + ph * k / 4;
     ctx.beginPath(); ctx.moveTo(px, gy); ctx.lineTo(px + pw, gy); ctx.stroke();
   }
-  if (!samples.length) {
-    ctx.font = FONT(11); ctx.fillStyle = COLORS.dim;
-    ctx.fillText('等待采样数据…', px + 8, py + ph / 2);
-    return;
-  }
-  let max = opt.max ?? (opt.min ?? 1);
+  ctx.font = FONT(9); ctx.fillStyle = C.axis;
+  let max = opt.max ?? 1;
   if (!opt.max) {
-    for (const s of samples)
-      for (const d of defs) max = Math.max(max, s[d.i]);
+    for (const s of samples) for (const d of defs) max = Math.max(max, s[d.i]);
     max = Math.ceil(max * 1.12) || 1;
   }
-  const base = opt.zeroBased === false ? 0 : 0;
+  ctx.fillText(String(max), x + 8, py + 4);
+  ctx.fillText('0', x + 8, py + ph + 3);
+  if (!samples.length) {
+    ctx.font = FONT(11); ctx.fillStyle = C.dim;
+    ctx.fillText('等待采样数据…', px + 10, py + ph / 2);
+    return;
+  }
   const X = (i) => px + (samples.length === 1 ? pw : pw * i / (samples.length - 1));
-  const Y = (v) => py + ph - ph * (v - base) / (max - base);
-  ctx.font = FONT(9);
-  ctx.fillStyle = COLORS.axis;
-  ctx.fillText(String(max), x + 4, py + 4);
-  ctx.fillText('0', x + 4, py + ph + 3);
+  const Y = (v) => py + ph - ph * Math.max(0, Math.min(1, v / max));
   for (const d of defs) {
-    ctx.strokeStyle = d.c; ctx.lineWidth = 2;
+    // 面积渐变：让折线更像游戏内的数据面板，而不是裸线条
+    const g = areaFill(ctx, py, py + ph, d.c);
+    ctx.beginPath();
+    ctx.moveTo(X(0), py + ph);
+    for (let i = 0; i < samples.length; i++) ctx.lineTo(X(i), Y(samples[i][d.i]));
+    ctx.lineTo(X(samples.length - 1), py + ph);
+    ctx.closePath(); ctx.fillStyle = g; ctx.fill();
     ctx.beginPath();
     for (let i = 0; i < samples.length; i++) {
       const xx = X(i), yy = Y(samples[i][d.i]);
       if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
     }
-    ctx.stroke();
-    // 末点标记
+    ctx.strokeStyle = d.c; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.stroke();
     const last = samples[samples.length - 1];
-    ctx.fillStyle = d.c;
-    ctx.fillRect(X(samples.length - 1) - 2, Y(last[d.i]) - 2, 4, 4);
+    dot(ctx, X(samples.length - 1), Y(last[d.i]), 2.6, d.c);
   }
-  let lx = px + 2;
+  // 图例
+  ctx.font = FONT(9);
+  let lx = px;
   for (const d of defs) {
-    ctx.fillStyle = d.c; ctx.fillRect(lx, y + h - 11, 8, 3);
-    ctx.fillStyle = COLORS.text;
-    ctx.fillText(d.n, lx + 11, y + h - 6);
-    lx += 14 + d.n.length * 11;
+    roundRect(ctx, lx, y + h - 13, 7, 7, 2);
+    ctx.fillStyle = d.c; ctx.fill();
+    ctx.fillStyle = C.text; ctx.fillText(d.n, lx + 11, y + h - 6);
+    lx += 20 + d.n.length * 10;
   }
 }
 
-function bars(ctx, x, y, w, h, values, names, color) {
-  const px = x + 12, py = y + 24, pw = w - 24, ph = h - 42;
+function bars(ctx, x, y, w, h, values, names) {
+  card(ctx, x, y, w, h, '当前行为分布');
+  const px = x + 14, py = y + 32, pw = w - 28, ph = h - 66;
   const n = values.length || 1;
   let max = 1;
   for (const v of values) max = Math.max(max, v);
   const bw = pw / n;
-  ctx.font = FONT(8);
+  ctx.strokeStyle = C.grid;
+  ctx.beginPath(); ctx.moveTo(px, py + ph); ctx.lineTo(px + pw, py + ph); ctx.stroke();
   for (let i = 0; i < n; i++) {
     const bh = ph * values[i] / max;
-    ctx.fillStyle = color;
-    ctx.fillRect(px + i * bw + 1, py + ph - bh, Math.max(1, bw - 2), bh);
-    if (n <= 16) {
-      ctx.fillStyle = COLORS.dim;
-      const label = names[i] || String(i);
-      ctx.fillText(label.slice(0, 2), px + i * bw + 1, py + ph + 11);
+    const bx = px + i * bw + 2, by = py + ph - bh;
+    const g = areaFill(ctx, by, py + ph, '#8ec8ff');
+    ctx.fillStyle = g;
+    roundRect(ctx, bx, by, Math.max(1, bw - 4), Math.max(1, bh), 3);
+    ctx.fill();
+    // 隔一个显示单字标签，14 类行为不再挤成一团
+    if (i % 2 === 0 && names[i]) {
+      ctx.font = FONT(9); ctx.fillStyle = C.dim;
+      ctx.fillText(names[i][0], bx, py + ph + 14);
     }
   }
-  ctx.strokeStyle = COLORS.grid;
-  ctx.beginPath(); ctx.moveTo(px, py + ph); ctx.lineTo(px + pw, py + ph); ctx.stroke();
 }
 
-// 主入口：在 render() 末尾调用；history 为 null 时显示空态提示
+// 主入口：由 ui.js 在抽屉 canvas 上调用；history 为 null 时显示空态
 export function drawCharts(ctx, f, W, H) {
-  const small = W < 560;
-  const pw = Math.min(small ? W - 16 : 760, W - 16);
-  const ph = Math.min(small ? H - 100 : 520, H - 60);
-  const x0 = (W - pw) / 2, y0 = (H - ph) / 2;
   const h = f.history;
-  ctx.save();
-  ctx.fillStyle = 'rgba(6,8,14,.72)';
-  ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = '#121622';
-  ctx.fillRect(x0, y0, pw, ph);
-  ctx.strokeStyle = '#5a6070';
-  ctx.strokeRect(x0, y0, pw, ph);
-  ctx.font = FONT(small ? 13 : 15);
-  ctx.fillStyle = '#ffe678';
-  ctx.fillText('殖民地统计图', x0 + 14, y0 + 24);
-  ctx.font = FONT(small ? 10 : 11);
-  ctx.fillStyle = '#9aa1b5';
-  ctx.fillText(`采样 ${h ? h.count : 0} 点 · 间隔 ${h ? h.interval.toFixed(1) : '-'}s · G / F2 关闭`,
-               x0 + 118, y0 + 24);
-
   const samples = (h && h.samples) || [];
   const m = f.meta || {};
-  const inner = pw - 28;
+  const small = W < 560;
+  if (ctx.clearRect) ctx.clearRect(0, 0, W, H);
+  ctx.font = FONT(10); ctx.fillStyle = C.dim;
+  ctx.fillText(`采样 ${samples.length} 点 · 间隔 ${h ? h.interval.toFixed(1) : '-'}s · G / F2 关闭`, 4, 14);
+  const top = 26;
   if (small) {
-    const ch = (ph - 70) / 3;
-    series(ctx, x0 + 14, y0 + 34, inner, ch, samples,
-      [{ i: 2, n: '人口', c: COLORS.pop }, { i: 3, n: '长者', c: COLORS.elder }],
-      { title: '人口 / 长者' });
-    series(ctx, x0 + 14, y0 + 40 + ch, inner, ch, samples,
-      [{ i: 5, n: '食物', c: COLORS.food }, { i: 6, n: '木材', c: COLORS.wood },
-       { i: 7, n: '石料', c: COLORS.stone }], { title: '库存趋势' });
-    series(ctx, x0 + 14, y0 + 46 + ch * 2, inner, ch, samples,
-      [{ i: 8, n: '幸福', c: COLORS.happy }], { max: 100, title: '幸福度（0-100）' });
+    const ch = (H - top - 26) / 3;
+    series(ctx, 0, top, W, ch - 6, samples,
+      [{ i: 2, n: '人口', c: C.pop }, { i: 3, n: '长者', c: C.elder }], '人口 / 长者');
+    series(ctx, 0, top + ch, W, ch - 6, samples,
+      [{ i: 5, n: '食物', c: C.food }, { i: 6, n: '木材', c: C.wood },
+       { i: 7, n: '石料', c: C.stone }], '库存趋势');
+    series(ctx, 0, top + ch * 2, W, ch - 6, samples,
+      [{ i: 8, n: '幸福', c: C.happy }], '幸福度（0-100）', { max: 100 });
   } else {
-    const cw = inner / 2 - 8, ch = (ph - 88) / 2;
-    const A = [x0 + 14, y0 + 34], B = [x0 + 22 + cw, y0 + 34];
-    const C = [x0 + 14, y0 + 42 + ch], D = [x0 + 22 + cw, y0 + 42 + ch];
-    panel(ctx, A[0], A[1], cw, ch, '人口 / 长者 / 房屋');
-    series(ctx, A[0], A[1], cw, ch, samples,
-      [{ i: 2, n: '人口', c: COLORS.pop }, { i: 3, n: '长者', c: COLORS.elder },
-       { i: 4, n: '房屋', c: COLORS.hut }]);
-    panel(ctx, B[0], B[1], cw, ch, '库存趋势');
-    series(ctx, B[0], B[1], cw, ch, samples,
-      [{ i: 5, n: '食物', c: COLORS.food }, { i: 6, n: '木材', c: COLORS.wood },
-       { i: 7, n: '石料', c: COLORS.stone }]);
-    panel(ctx, C[0], C[1], cw, ch, '幸福度（0-100）');
-    series(ctx, C[0], C[1], cw, ch, samples,
-      [{ i: 8, n: '幸福', c: COLORS.happy }], { max: 100 });
-    panel(ctx, D[0], D[1], cw, ch, '当前行为分布');
-    const last = samples.length ? samples[samples.length - 1][15] : [];
-    bars(ctx, D[0], D[1], cw, ch, last, BEH_NAMES, COLORS.bar);
-    // 底部摘要条
-    ctx.font = FONT(11);
-    ctx.fillStyle = '#a8e0d0';
-    ctx.fillText(`${m.dateLabel || '第 1 天'} · ${m.phaseName || '白天'} · ` +
-      `${m.seasonName ?? '春'}季 · ${m.weatherName ?? '晴'} · 殖民地 ${f.colonies?.count ?? (samples.length ? samples[samples.length-1][12] : 1)}/${f.colonies?.max ?? 24} · ` +
-      `商队成交 ${m.tradeDeals ?? 0} · ` +
-      `累计议事 ${m.meetings ?? 0} 次 · 死亡 ${m.deaths ?? 0} · 决议 ${m.decree ? '生效中' : '无'}`,
-      x0 + 16, y0 + ph - 14);
+    const gap = 12, cw = (W - gap) / 2, ch = (H - top - 30 - gap) / 2;
+    const A = [0, top], B = [cw + gap, top];
+    const Cc = [0, top + ch + gap], D = [cw + gap, top + ch + gap];
+    series(ctx, ...A, cw, ch, samples,
+      [{ i: 2, n: '人口', c: C.pop }, { i: 3, n: '长者', c: C.elder },
+       { i: 4, n: '房屋', c: C.hut }], '人口 / 长者 / 房屋');
+    series(ctx, ...B, cw, ch, samples,
+      [{ i: 5, n: '食物', c: C.food }, { i: 6, n: '木材', c: C.wood },
+       { i: 7, n: '石料', c: C.stone }], '库存趋势');
+    series(ctx, ...Cc, cw, ch, samples,
+      [{ i: 8, n: '幸福', c: C.happy }], '幸福度（0-100）', { max: 100 });
+    bars(ctx, ...D, cw, ch, samples.length ? samples[samples.length - 1][15] : [], BEH_NAMES);
   }
-  ctx.restore();
+  // 底部摘要
+  ctx.font = FONT(10); ctx.fillStyle = '#a8e0d0';
+  ctx.fillText(`${m.dateLabel || '第 1 天'} · ${m.phaseName || '白天'} · ` +
+    `${m.seasonName ?? '春'}季 · ${m.weatherName ?? '晴'} · 殖民地 ${f.colonies?.count ?? 1}/${f.colonies?.max ?? 24} · ` +
+    `商队成交 ${m.tradeDeals ?? 0} · 累计议事 ${m.meetings ?? 0} 次 · 死亡 ${m.deaths ?? 0} · 决议 ${m.decree ? '生效中' : '无'}`,
+    4, H - 6);
 }

@@ -280,14 +280,46 @@ void fillWorldFrame(const Sim& sim, Frame& f) {
     f.deaths = sim.stats.deaths;
     f.huts = sim.hutCount;
     f.elders = sim.stats.elders;
+    // 单位面积容人限制与生育诊断：与效用评分 / 生育协程读同一份每 tick 缓存
+    f.carrying = sim.colonyCapacity(sim.world.activeColony);
+    f.crowd = sim.crowdOf(sim.world.activeColony);
+    f.deathsHunger = sim.stats.deathsHunger;
+    f.deathsThirst = sim.stats.deathsThirst;
+    f.deathsAge = sim.stats.deathsAge;
+    f.deathsDisease = sim.stats.deathsDisease;
+    f.deathsCold = sim.stats.deathsCold;
+    f.deathsExhaustion = sim.stats.deathsExhaustion;
+    f.deathsBirth = sim.stats.deathsBirth;
     f.decree = static_cast<int>(sim.decree.type);
     f.decreeRemain = sim.decree.remain;
     f.councilMeetings = sim.decree.meetings;
+    f.decreeAdherence = sim.decree.adherence;
+    f.decreeReason = static_cast<int>(sim.decree.reason);
+    f.decreeVoters = sim.decree.voters;
+    f.decreeWinnerVotes = sim.decree.winnerVotes;
     f.avgHappy = sim.stats.avgHappy;
     f.tickMs = sim.stats.tickMs;
-    f.food = sim.world.stock.food;
-    f.wood = sim.world.stock.wood;
-    f.stone = sim.world.stock.stone;
+    // 分据点独立库存：帧内库存口径 = 当前聚焦据点（activeColony）
+    const Stockpile& st = sim.colonyStock(sim.world.activeColony);
+    f.food = st.food;
+    f.wood = st.wood;
+    f.stone = st.stone;
+    // 复用已有的 O(cap) 帧构建遍历，顺带聚合个体 context（不新增帧通道）
+    float vs = 0, kn = 0, ex = 0; int vn = 0;
+    for (int i = 0; i < sim.ag.cap; ++i) {
+        if (!sim.ag.alive[i]) continue;
+        vs += static_cast<float>(sim.visionRadius(i));
+        const AgentContext& c = sim.agentContext(i);
+        kn += c.known; ex += static_cast<float>(c.experience);
+        // 可育人口：成年、未老年、冷却结束且有房（与 Beh::Mate 的个体门槛一致）
+        if (sim.ageOf(i) >= FERTILE_AGE_MIN && sim.ageOf(i) < FERTILE_AGE_MAX
+            && sim.ag.birthCd[i] <= 0.f && sim.ag.hut[i] >= 0
+            && sim.ag.health[i] > 60.f && sim.ag.happiness[i] > 50.f) ++f.fertile;
+        ++vn;
+    }
+    f.avgVision = vn ? vs / static_cast<float>(vn) : 0.f;
+    f.avgKnown = vn ? kn / static_cast<float>(vn) : 0.f;
+    f.avgExperience = vn ? ex / static_cast<float>(vn) : 0.f;
     f.paused = sim.paused;
     f.speedMul = sim.speedMul;
     f.evals = sim.stats.evals;
@@ -303,6 +335,7 @@ void fillWorldFrame(const Sim& sim, Frame& f) {
     f.historyJson = historyToJson(sim);
     f.coloniesJson = sim.coloniesJson();
     f.climateJson = sim.climateJson();
+    f.councilJson = sim.councilJson();
     f.activeColony = sim.world.activeColony;
     f.colonyCount = sim.world.colonyCount();
     f.season = static_cast<int>(sim.season());
@@ -417,9 +450,26 @@ std::string frameToJson(const Frame& f) {
     appendIntKV(o, ",\"deaths\":", f.deaths);
     appendIntKV(o, ",\"huts\":", f.huts);
     appendIntKV(o, ",\"elders\":", f.elders);
+    appendIntKV(o, ",\"carrying\":", f.carrying);
+    o += ",\"crowd\":" + std::to_string(f.crowd);
+    appendIntKV(o, ",\"fertile\":", f.fertile);
+    appendIntKV(o, ",\"deathsHunger\":", f.deathsHunger);
+    appendIntKV(o, ",\"deathsThirst\":", f.deathsThirst);
+    appendIntKV(o, ",\"deathsAge\":", f.deathsAge);
+    appendIntKV(o, ",\"deathsDisease\":", f.deathsDisease);
+    appendIntKV(o, ",\"deathsCold\":", f.deathsCold);
+    appendIntKV(o, ",\"deathsExhaustion\":", f.deathsExhaustion);
+    appendIntKV(o, ",\"deathsBirth\":", f.deathsBirth);
     appendIntKV(o, ",\"decree\":", f.decree);
     appendIntKV(o, ",\"meetings\":", f.councilMeetings);
     o += ",\"decreeRemain\":" + std::to_string(f.decreeRemain);
+    o += ",\"decreeAdherence\":" + std::to_string(f.decreeAdherence);
+    appendIntKV(o, ",\"decreeReason\":", f.decreeReason);
+    appendIntKV(o, ",\"decreeVoters\":", f.decreeVoters);
+    appendIntKV(o, ",\"decreeWinnerVotes\":", f.decreeWinnerVotes);
+    o += ",\"avgVision\":" + std::to_string(f.avgVision)
+       + ",\"avgKnown\":" + std::to_string(f.avgKnown)
+       + ",\"avgExperience\":" + std::to_string(f.avgExperience);
     o += ",\"happy\":" + std::to_string(f.avgHappy);
     o += ",\"tickMs\":" + std::to_string(f.tickMs);
     appendIntKV(o, ",\"food\":", f.food);
@@ -480,6 +530,7 @@ std::string frameToJson(const Frame& f) {
     o += ",\"history\":" + (f.historyJson.empty() ? "null" : f.historyJson);
     o += ",\"colonies\":" + (f.coloniesJson.empty() ? "null" : f.coloniesJson);
     o += ",\"climate\":" + (f.climateJson.empty() ? "null" : f.climateJson);
+    o += ",\"council\":" + (f.councilJson.empty() ? "null" : f.councilJson);
     o += "}";
     return o;
 }
@@ -536,6 +587,9 @@ std::string packSprites(const std::vector<Sprite>& sprites) {
 std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const DeltaPacket* pkt) {
     std::string o;
     o.reserve(24u * 1024u);
+    // 关键帧是唯一的恢复点（首帧 / 视口变化 / resync）：必须自包含，
+    // 否则新帧源在 meta 或纪要被降频时只能合成空骨架。
+    const bool kf = (pkt != nullptr && pkt->keyframe);
     appendIntKV(o, "{\"version\":", FRAME_PROTOCOL_VERSION);
     appendIntKV(o, ",\"seq\":", f.seq);
     appendIntKV(o, ",\"tick\":", f.tick);
@@ -550,13 +604,13 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
        + ",\"camX\":" + std::to_string(f.viewport.camX)
        + ",\"camY\":" + std::to_string(f.viewport.camY)
        + ",\"zoom\":" + std::to_string(f.viewport.zoom) + "}";
-    if (pkt && !pkt->keyframe) {
+    if (pkt && !kf) {
         // 差分帧：只有变化的瓦片格与精灵记录，静态地形/小地图仍来自握手
         o += ",\"kf\":0,\"tiles\":null,\"sprites\":null";
         o += ",\"tdelta\":" + jstr(pkt->tileDelta);
         o += ",\"sdelta\":" + jstr(pkt->spriteDelta);
     } else {
-        if (pkt) o += ",\"kf\":1";
+        if (kf) o += ",\"kf\":1";
         // 关键帧：三个完整动态通道；静态 biome/elev/minimap 由握手提供
         o += ",\"tiles\":{";
         o += "\"res\":" + jstr(base64Encode(f.res.data(), f.res.size()));
@@ -566,7 +620,7 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
         o += ",\"sprites\":" + jstr(packSprites(f.sprites));
     }
     o += ",\"meta\":";
-    if (flags.meta) {
+    if (flags.meta || kf) {
         o += "{\"time\":" + std::to_string(f.time);
         appendIntKV(o, ",\"day\":", f.day);
         o += ",\"clock\":" + jstr(f.clock);
@@ -594,9 +648,26 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
         appendIntKV(o, ",\"deaths\":", f.deaths);
         appendIntKV(o, ",\"huts\":", f.huts);
         appendIntKV(o, ",\"elders\":", f.elders);
+        appendIntKV(o, ",\"carrying\":", f.carrying);
+        o += ",\"crowd\":" + std::to_string(f.crowd);
+        appendIntKV(o, ",\"fertile\":", f.fertile);
+        appendIntKV(o, ",\"deathsHunger\":", f.deathsHunger);
+        appendIntKV(o, ",\"deathsThirst\":", f.deathsThirst);
+        appendIntKV(o, ",\"deathsAge\":", f.deathsAge);
+        appendIntKV(o, ",\"deathsDisease\":", f.deathsDisease);
+        appendIntKV(o, ",\"deathsCold\":", f.deathsCold);
+        appendIntKV(o, ",\"deathsExhaustion\":", f.deathsExhaustion);
+        appendIntKV(o, ",\"deathsBirth\":", f.deathsBirth);
         appendIntKV(o, ",\"decree\":", f.decree);
         appendIntKV(o, ",\"meetings\":", f.councilMeetings);
         o += ",\"decreeRemain\":" + std::to_string(f.decreeRemain);
+        o += ",\"decreeAdherence\":" + std::to_string(f.decreeAdherence);
+        appendIntKV(o, ",\"decreeReason\":", f.decreeReason);
+        appendIntKV(o, ",\"decreeVoters\":", f.decreeVoters);
+        appendIntKV(o, ",\"decreeWinnerVotes\":", f.decreeWinnerVotes);
+        o += ",\"avgVision\":" + std::to_string(f.avgVision);
+        o += ",\"avgKnown\":" + std::to_string(f.avgKnown);
+        o += ",\"avgExperience\":" + std::to_string(f.avgExperience);
         o += ",\"happy\":" + std::to_string(f.avgHappy);
         o += ",\"tickMs\":" + std::to_string(f.tickMs);
         appendIntKV(o, ",\"food\":", f.food);
@@ -636,13 +707,17 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
         o += "]";
     } else o += "null";
     o += ",\"history\":";
-    if (flags.stats && !f.historyJson.empty()) o += f.historyJson;
+    if ((flags.stats || kf) && !f.historyJson.empty()) o += f.historyJson;
     else o += "null";
     o += ",\"colonies\":";
-    if (flags.stats && !f.coloniesJson.empty()) o += f.coloniesJson;
+    if ((flags.stats || kf) && !f.coloniesJson.empty()) o += f.coloniesJson;
     else o += "null";
     o += ",\"climate\":";
-    if (flags.stats && !f.climateJson.empty()) o += f.climateJson;
+    if ((flags.stats || kf) && !f.climateJson.empty()) o += f.climateJson;
+    else o += "null";
+    // 会议纪要走 1Hz stats 通道；关键帧强制携带，重连/resync 必带
+    o += ",\"council\":";
+    if ((flags.stats || kf) && !f.councilJson.empty()) o += f.councilJson;
     else o += "null";
     o += "}";
     return o;

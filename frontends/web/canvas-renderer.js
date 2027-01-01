@@ -9,12 +9,11 @@
 //   - 设备像素比（DPR）适配，手机高分屏不再发虚
 //   - 静态瓦片层离屏烘焙（相当于原生版的区块缓存）
 //   - 精灵图集运行时烘焙（色块绘制 → 一次 drawImage）
-//   - 窄屏响应式 HUD / 帮助 / 日志 / 选中面板
+//   - UI 层完全剥离到 DOM（ui.js），画布只负责世界画面
 //   - 篝火按真实精灵位置叠加 ADD 光晕
 // ============================================================
-import { TILE_W, TILE_H, ELEV_PX, BIOME, MINIMAP, SPR, SHIRTS, SKINS, MODELS,
+import { TILE_W, TILE_H, ELEV_PX, BIOME, SPR, MODELS,
          SPR_FLIP_MASK, SPR_FLIP_ELDER, decodeB64, shade } from './palette.js';
-import { drawCharts } from './charts.js';
 
 export class CanvasRenderer {
   constructor(canvas, ctx) {
@@ -25,8 +24,6 @@ export class CanvasRenderer {
     this.W = 0; this.H = 0;
     this.tileLayer = null;
     this.tileKey = '';
-    this.minimapImg = null;       // 小地图位图（握手数据不变时复用）
-    this.minimapSrc = null;
     this.sprites = new Map();     // 烘焙后的精灵位图缓存
   }
 
@@ -40,6 +37,7 @@ export class CanvasRenderer {
     this.W = w; this.H = h;
     this.tileLayer = null; this.tileKey = '';
     this.sprites.clear();
+    this.glowCanvas = null; this.glowR = 0;
   }
 
   // 与 C++ Renderer::worldToScreen 完全同构
@@ -104,21 +102,21 @@ export class CanvasRenderer {
     }
   }
 
-  // 小地图位图只在握手数据变化时重建；dots 与视口框仍逐帧绘制
-  ensureMinimap(f) {
-    if (this.minimapImg && this.minimapSrc === f.minimap) return this.minimapImg;
-    const mm = decodeB64(f.minimap);
-    const img = this.ctx.createImageData(128, 128);
-    for (let i = 0; i < 128 * 128; i++) {
-      const c = MINIMAP[mm[i]] ?? MINIMAP[7];
-      img.data[i * 4] = (c >> 16) & 255;
-      img.data[i * 4 + 1] = (c >> 8) & 255;
-      img.data[i * 4 + 2] = c & 255;
-      img.data[i * 4 + 3] = 255;
-    }
-    this.minimapImg = img;
-    this.minimapSrc = f.minimap;
-    return img;
+  // 篝火辉光：径向渐变烘焙一次，之后用 globalAlpha + drawImage 表现夜间强度与呼吸。
+  // 原先每帧为每个光源 createRadialGradient 并整块 fillRect，是夜间最贵的填充操作。
+  ensureGlow(z) {
+    const r = Math.round(110 * z);
+    if (this.glowCanvas && this.glowR === r) return this.glowCanvas;
+    const off = this.offscreen(r * 2, r * 2);
+    if (!off || !off.ctx.createRadialGradient) { this.glowCanvas = null; this.glowR = r; return null; }
+    const g = off.ctx.createRadialGradient(r, r, 0, r, r, r);
+    g.addColorStop(0, 'rgba(255,170,60,1)');
+    g.addColorStop(1, 'rgba(255,170,60,0)');
+    off.ctx.fillStyle = g;
+    off.ctx.fillRect(0, 0, r * 2, r * 2);
+    this.glowCanvas = off.canvas;
+    this.glowR = r;
+    return this.glowCanvas;
   }
 
   ensureTileLayer(f) {
@@ -141,8 +139,9 @@ export class CanvasRenderer {
     ctx.fillStyle = '#0c101c';
     ctx.fillRect(0, 0, W, H);
 
-    // 本帧只用到 elev 做精灵抬升；其余 4 个通道无需逐帧 base64 解码
-    const elev = decodeB64(f.tiles.elev);
+    // 本帧只用到 elev 做精灵抬升；WS 帧源直接挂上已解码数组，
+    // 避免「merge 里 encodeB64 → 这里 decodeB64」的每帧往返（离线夹具走回退路径）
+    const elev = f.elevArr || decodeB64(f.tiles.elev);
     const vw = f.view.w, vh = f.view.h;
 
     // 1) 等距瓦片（缓存命中时一次 drawImage）
@@ -166,15 +165,25 @@ export class CanvasRenderer {
     }
 
     // 3) 精灵（核心已按深度键排序；动画调度器提供帧间插值坐标）
-    for (let si = 0; si < f.sprites.length; si++) {
-      const s = f.sprites[si];
-      const [x, y] = anim ? anim.position(s, si, alpha) : [s[0], s[1]];
-      const [kind, variant, overlay, flip, id] = [s[2], s[3], s[4], s[5], s[6]];
+    // 热路径零分配：投影内联为标量，插值写入复用缓冲。
+    // 100fps × 1000 精灵时，原先每帧 ~3000 次临时数组分配是移动端 GC 抖动主因。
+    const camIX = (f.view.camX - f.view.camY) * (TILE_W / 2);
+    const camIY = (f.view.camX + f.view.camY) * (TILE_H / 2);
+    const halfW = W / 2, halfH = H / 2;
+    const pos = this.spritePos || (this.spritePos = [0, 0]);
+    const list = f.sprites;
+    for (let si = 0; si < list.length; si++) {
+      const s = list[si];
+      let x, y;
+      if (anim && anim.positionInto) { anim.positionInto(s, si, alpha, pos); x = pos[0]; y = pos[1]; }
+      else { const p = anim ? anim.position(s, si, alpha) : s; x = p[0]; y = p[1]; }
       const lx = Math.floor(x) - f.view.x0, ly = Math.floor(y) - f.view.y0;
       const e = (lx >= 0 && ly >= 0 && lx < vw && ly < vh) ? elev[ly * vw + lx] : 0;
-      const [sx, sy] = this.entityScreen(f, x, y, e);
+      // 与 entityScreen/worldToScreen 同构
+      const sx = ((x - y) * (TILE_W / 2) - camIX) * z + halfW;
+      const sy = ((x + y) * (TILE_H / 2) + TILE_H / 2 - e * ELEV_PX - camIY) * z + halfH;
       if (sx < -60 || sy < -80 || sx > W + 60 || sy > H + 80) continue;
-      this.drawSprite(ctx, sx, sy, kind, variant, overlay, flip, z, id);
+      this.drawSprite(ctx, sx, sy, s[2], s[3], s[4], s[5], z, s[6]);
     }
 
     // 4) 昼夜遮罩 + 篝火点光源（按真实篝火位置，ADD 混合）
@@ -189,191 +198,33 @@ export class CanvasRenderer {
       }
       if (!lights.length)
         lights.push(this.entityScreen(f, f.view.camX + 0.5, f.view.camY + 0.5, 0));
-      const prevOp = ctx.globalCompositeOperation;
+      const prevOp = ctx.globalCompositeOperation, prevAlpha = ctx.globalAlpha;
       ctx.globalCompositeOperation = 'lighter';
-      for (const [cx, cy] of lights) {
-        // 统一相位的轻微呼吸（1±0.06），所有光源同拍，不再是各自随机闪
-        const pulse = 1 + 0.06 * Math.sin(phase * Math.PI * 2);
+      const glow = this.ctx.drawImage ? this.ensureGlow(z) : null;
+      // 统一相位的轻微呼吸（1±0.06），所有光源同拍，不再是各自随机闪
+      const pulse = 1 + 0.06 * Math.sin(phase * Math.PI * 2);
+      if (glow) {
+        const d = this.glowR * pulse;
+        ctx.globalAlpha = f.meta.night * 0.38 * pulse;
+        for (const [cx, cy] of lights) ctx.drawImage(glow, cx - d, cy - d, d * 2, d * 2);
+      } else {
+        // 无离屏 / drawImage 的 mock ctx：退回原逐光源渐变路径
         const r = 110 * z * pulse;
-        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-        g.addColorStop(0, `rgba(255,170,60,${(f.meta.night * 0.38 * pulse).toFixed(3)})`);
-        g.addColorStop(1, 'rgba(255,170,60,0)');
-        ctx.fillStyle = g;
-        ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+        for (const [cx, cy] of lights) {
+          const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+          g.addColorStop(0, `rgba(255,170,60,${(f.meta.night * 0.38 * pulse).toFixed(3)})`);
+          g.addColorStop(1, 'rgba(255,170,60,0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+        }
       }
+      ctx.globalAlpha = prevAlpha;
       ctx.globalCompositeOperation = prevOp || 'source-over';
     }
     this.drawClimateLayer(ctx, f, W, H, z, phase);
 
-    // 5) 小地图（窄屏也不越界）
-    const mmX = Math.max(8, W - 140), mmY = 44;
-    ctx.putImageData(this.ensureMinimap(f), mmX, mmY);
-    ctx.strokeStyle = 'rgba(200,200,210,.7)';
-    ctx.strokeRect(mmX, mmY, 128, 128);
-    ctx.fillStyle = 'rgba(255,240,120,.85)';
-    for (const [ax, ay] of f.dots) ctx.fillRect(mmX + Math.floor(ax / 2), mmY + Math.floor(ay / 2), 1, 1);
-    ctx.strokeStyle = 'rgba(255,255,255,.8)';
-    ctx.strokeRect(mmX + f.view.x0 / 2, mmY + f.view.y0 / 2,
-      Math.max(2, (f.view.x1 - f.view.x0) / 2), Math.max(2, (f.view.y1 - f.view.y0) / 2));
-    // 全局大陆上的殖民据点：旗帜色方块 + 当前据点的白色外环
-    const cols = f.colonies && f.colonies.list;
-    if (cols) for (const c of cols) {
-      const px = mmX + Math.floor(c.x / 2), py = mmY + Math.floor(c.y / 2);
-      ctx.fillStyle = `#${(c.tint >>> 0 & 0xffffff).toString(16).padStart(6, '0')}`;
-      ctx.fillRect(px - 2, py - 2, 5, 5);
-      if (c.id === (f.colonies.active ?? -1)) {
-        ctx.strokeStyle = 'rgba(255,255,255,.95)';
-        ctx.strokeRect(px - 4, py - 4, 9, 9);
-      }
-    }
-
-    // 6) HUD（窄屏两行，避免文字挤成一团）
-    ctx.fillStyle = 'rgba(14,16,22,.85)';
-    ctx.fillRect(0, 0, W, W < 560 ? 44 : 32);
-    const m = f.meta;
-    const font = (px) => `${px}px "WenQuanYi Micro Hei", "Microsoft YaHei", sans-serif`;
-    ctx.font = font(W < 560 ? 12 : 14);
-    ctx.fillStyle = '#ebebf0';
-    if (W < 560) {
-      ctx.fillText(`人口 ${m.pop} · 第${m.day}天 ${m.clock} · 幸福 ${m.happy.toFixed(0)}%${m.paused ? ' · 暂停' : ''}`, 10, 17);
-      ctx.font = font(11);
-      ctx.fillStyle = '#a0a5b4';
-      ctx.fillText(`食物 ${m.food}  木材 ${m.wood}  石料 ${m.stone} · ×${m.speed}`, 10, 35);
-    } else {
-      ctx.fillText(`人口 ${m.pop} · 第${m.day}天 ${m.clock} · 食物 ${m.food}  木材 ${m.wood}  石料 ${m.stone} · 幸福 ${m.happy.toFixed(0)}% · 速度 ×${m.speed}${m.paused ? ' · 已暂停' : ''}`, 12, 21);
-      ctx.font = font(12);
-      ctx.fillStyle = '#a0a5b4';
-      ctx.fillText('H 帮助 · F3 调试 · G 统计图', W - 210, 20);
-    }
-
-    // 选中面板（窄屏自适应宽度）
-    const pw = Math.min(252, W - 24), barW = pw - 28;
-    const panelY = H - (W < 560 ? 172 : 196), panelH = (W < 560 ? 160 : 184);
-    if (f.sel) {
-      ctx.fillStyle = 'rgba(14,16,22,.9)';
-      ctx.fillRect(12, panelY, pw, panelH);
-      ctx.strokeStyle = '#5a5f6e';
-      ctx.strokeRect(12, panelY, pw, panelH);
-      ctx.font = font(14);
-      ctx.fillStyle = '#ffe678';
-      ctx.fillText(f.sel.title, 24, panelY + 22);
-      ctx.font = font(12);
-      ctx.fillStyle = '#aaafbe';
-      ctx.fillText(f.sel.sub, 24, panelY + 44);
-      const names = ['饥饿', '口渴', '疲劳', '健康', '幸福'];
-      const colors = ['#e69632', '#4696e6', '#a078dc', '#5ac85a', '#f0c83c'];
-      for (let k = 0; k < 5; k++) {
-        const y = panelY + 62 + k * 22;
-        ctx.fillStyle = '#1e2028'; ctx.fillRect(24, y, barW, 11);
-        ctx.fillStyle = colors[k]; ctx.fillRect(24, y, barW * Math.max(0, Math.min(1, f.sel.bars[k])), 11);
-        ctx.fillStyle = '#ebebeb'; ctx.font = font(11);
-        ctx.fillText(`${names[k]} ${(f.sel.bars[k] * 100).toFixed(0)}`, 28, y + 10);
-      }
-      ctx.fillStyle = '#8c91a0';
-      ctx.fillText('F 跟随 · Esc 取消', 24, panelY + panelH - 12);
-    }
-
-    // 事件日志（宽屏固定右侧；窄屏有选中面板时让位）
-    if (!f.sel || W >= 560) {
-      const logX = Math.max(8, W - Math.min(372, W - 16));
-      let ly2 = H - 14, shown = 0;
-      ctx.font = font(W < 560 ? 11 : 12);
-      const maxLines = W < 560 ? 2 : 6;
-      for (let i = f.log.length - 1; i >= 0 && shown < maxLines; i--, shown++) {
-        ctx.fillStyle = '#d2d4dc';
-        ctx.fillText(f.log[i], logX, ly2);
-        ly2 -= 18;
-      }
-    }
-
-    // 时间天数卡：第几天 / 时刻 / 昼夜阶段与进度 / 累计运行天数
-    const tx = W < 560 ? 8 : 12, ty = W < 560 ? 62 : 58;
-    const tw = W < 560 ? 172 : 196, th = W < 560 ? 58 : 64;
-    ctx.fillStyle = 'rgba(14,16,22,.88)';
-    ctx.fillRect(tx, ty, tw, th);
-    ctx.strokeStyle = '#3a4154';
-    ctx.strokeRect(tx, ty, tw, th);
-    ctx.font = font(W < 560 ? 15 : 17);
-    ctx.fillStyle = '#ffe678';
-    ctx.fillText(`第 ${m.day ?? 1} 天`, tx + 9, ty + 22);
-    ctx.font = font(W < 560 ? 13 : 15);
-    ctx.fillStyle = '#e7e9f0';
-    ctx.fillText(m.clock || '00:00', tx + tw - (W < 560 ? 56 : 62), ty + 22);
-    ctx.font = font(11);
-    ctx.fillStyle = '#9ad6c8';
-    ctx.fillText(`${m.phaseName || '白天'} · 已运行 ${(m.elapsedDays ?? 0).toFixed(1)} 天 · ×${m.speed ?? 1}`,
-                 tx + 9, ty + 38);
-    const dayBarW = tw - 18;
-    ctx.fillStyle = '#232a3c';
-    ctx.fillRect(tx + 9, ty + th - 14, dayBarW, 5);
-    // 昼段用暖色、夜段用冷色，进度游标为当前时刻
-    ctx.fillStyle = '#e8b45c';
-    ctx.fillRect(tx + 9, ty + th - 14, dayBarW * 0.72, 5);
-    ctx.fillStyle = '#3c4b80';
-    ctx.fillRect(tx + 9 + dayBarW * 0.72, ty + th - 14, dayBarW * 0.28, 5);
-    const cur = Math.max(0, Math.min(1, m.dayFrac ?? 0));
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(tx + 9 + dayBarW * cur - 1, ty + th - 16, 2, 9);
-
-    // 议事状态行：商量出的共识、剩余时间与长者统计
-    const decreeNames = ['无决议', '优先采石', '优先伐木', '优先捕鱼', '扩建房屋', '休养生息'];
-    const dName = decreeNames[m.decree ?? 0] || '无决议';
-    ctx.font = font(W < 560 ? 10 : 12);
-    ctx.fillStyle = '#9ad6c8';
-    const council = `议事 ${dName}${m.decree ? ` · 剩 ${Math.max(0, m.decreeRemain ?? 0).toFixed(0)}s` : ''}`
-      + ` · 长者 ${m.elders ?? 0} · 开会 ${m.meetings ?? 0} 次`;
-    // 宽屏放在时间卡右侧同一水平线；窄屏放在 HUD 条与时间卡之间
-    const cx0 = W < 560 ? 8 : tx + tw + 12, cy0 = W < 560 ? 54 : ty + 18;
-    ctx.fillStyle = 'rgba(14,16,22,.82)';
-    ctx.fillRect(cx0 - 5, cy0 - 13, W < 560 ? W - 16 : 430, 19);
-    ctx.fillStyle = '#9ad6c8';
-    ctx.fillText(council, cx0, cy0);
-
-    // 全局大陆 + 据点：当前聚焦的殖民地、数量与活动半径
-    const cl = f.colonies && f.colonies.list;
-    const colCur = cl && cl.find(c => c.id === (f.colonies.active ?? 0));
-    if (cl) {
-      const colY = W < 560 ? 130 : ty + th + 16;
-      const colX = W < 560 ? 8 : tx;
-      ctx.font = font(W < 560 ? 10 : 12);
-      ctx.fillStyle = 'rgba(14,16,22,.82)';
-      ctx.fillRect(colX - 5, colY - 13, W < 560 ? W - 16 : tw + 4, 19);
-      ctx.fillStyle = '#ffe678';
-      ctx.fillText(`殖民地 ${colCur ? colCur.name : '—'} · ${cl.length}/${f.colonies.max}`
-                   + (colCur ? ` · 人口 ${colCur.pop}` : '') + ` · 半径 ${f.colonies.radius}`, colX, colY);
-    }
-    // 季节 / 年份 / 天气 / 商队：与气候粒子同源的 meta 字段
-    {
-      const wY = W < 560 ? 148 : ty + th + 38, wX = W < 560 ? 8 : tx;
-      ctx.font = font(W < 560 ? 10 : 12);
-      ctx.fillStyle = 'rgba(14,16,22,.82)';
-      ctx.fillRect(wX - 5, wY - 13, W < 560 ? W - 16 : tw + 130, 19);
-      ctx.fillStyle = '#9ad6c8';
-      ctx.fillText(`第${m.year ?? 1}年 ${m.seasonName ?? '春'}季 · ${m.weatherName ?? '晴'}`
-        + ` · 在途商队 ${m.caravans ?? 0} · 成交 ${m.tradeDeals ?? 0}`, wX, wY);
-    }
-
-    const dbgY = W < 560 ? 178 : 196;
-    if (m.showDebug) {
-      ctx.fillStyle = 'rgba(10,12,20,.85)';
-      ctx.fillRect(8, dbgY - 15, W < 560 ? W - 16 : 440, 68);
-      ctx.font = '12px monospace';
-      ctx.fillStyle = '#8ce68c';
-      ctx.fillText(`FPS ${m.fps.toFixed(0)} · 帧 ${m.frameMs.toFixed(2)}ms · 模拟 ${m.tickMs.toFixed(2)}ms/tick`, 12, dbgY);
-      ctx.fillText(`人口 ${m.pop} · AI评估 ${m.evals}/tick · 寻路队列 ${m.queue} · 扩展 ${m.exp}`, 12, dbgY + 16);
-      ctx.fillText(`相机 (${f.view.camX.toFixed(0)},${f.view.camY.toFixed(0)}) ×${z} · 修复 ${m.repairs ?? 0}`, 12, dbgY + 32);
-      if (anim) {
-        const st = anim.stats();
-        ctx.fillText(`动画 ${st.fps.toFixed(0)}fps · 绘制 ${st.rendered} · 跳过 ${st.skipped} · 插值 ${st.tracked}`, 12, dbgY + 48);
-      }
-    }
-    if (m.paused) {
-      ctx.font = font(14);
-      ctx.fillStyle = '#ffe678';
-      ctx.fillText('‖ 已暂停 —— 空格继续', Math.max(8, W / 2 - 90), dbgY - 6);
-    }
-    if (m.showCharts) drawCharts(ctx, f, W, H);
-    if (m.showHelp) this.help(W, H);
+    // 界面层全部交给 DOM（ui.js）：此处只画世界，避免每帧重复绘制 HUD
+    // 文字/卡片，也避免移动端 canvas 内硬编码坐标与 DOM 叠压。
   }
 
   // 季节色调 + 天气粒子：全部由 (i, animPhase) 确定性推导，无随机闪烁
@@ -433,48 +284,6 @@ export class CanvasRenderer {
       ctx.fillRect(Math.round(xx), Math.round(y), 1, storm ? 9 : 6);
       if (storm) ctx.fillRect(Math.round(xx) - 2, Math.round(y) + 6, 1, 4);
     }
-  }
-
-  help(W, H) {
-    const ctx = this.ctx;
-    const pw = Math.min(560, W - 24), ph = Math.min(420, H - 24);
-    const x0 = (W - pw) / 2, y0 = (H - ph) / 2;
-    const small = W < 560;
-    const font = (p) => `${p}px "WenQuanYi Micro Hei", sans-serif`;
-    ctx.fillStyle = 'rgba(10,12,18,.92)';
-    ctx.fillRect(x0, y0, pw, ph);
-    ctx.strokeStyle = '#787d8c';
-    ctx.strokeRect(x0, y0, pw, ph);
-    ctx.font = font(small ? 13 : 14);
-    ctx.fillStyle = '#ffe678';
-    ctx.fillText('操作说明', x0 + (small ? 14 : pw / 2 - 36), y0 + 28);
-    const lines = [
-      'WASD / 方向键 —— 平移        拖拽 —— 平移',
-      '+ / - / 滚轮 / 双指捏合 —— 缩放',
-      '点按 —— 选择居民    F —— 跟随',
-      '空格 —— 暂停 / 继续    1/2/3 —— 速度',
-      'F5 保存 · F9 载入 · N 新世界',
-      'F3 调试 · G / F2 统计图 · F12 截图 · H 关闭帮助',
-      '', '居民有饥饿 / 口渴 / 疲劳 / 健康 / 幸福五项需求，',
-      '由效用 AI 驱动 14 种行为：采果、饮水、睡眠、',
-      '社交、伐木、采石、建屋、钓鱼、闲逛、议事……',
-      '', '8 种外观模型，居民会衰老、变为长者直至寿终；',
-      '多人聚在一起商量后形成短期决议，影响全员劳动倾向。',
-      'G / F2 看统计图：人口、库存、幸福与行为分布；',
-      '世界是一整片大陆，殖民地只是半径有限的据点。',
-      '「建据点」后点地图选址，「切据点」轮换聚焦；',
-      '小地图彩色方块标出各据点，白框是当前焦点。',
-      '16 天为一年，春夏秋冬各 4 天；天气每日变化，',
-      '雨雪风暴拖慢行程、影响心情与浆果树木生长。',
-      '多个据点间会派出商队，以粮换回木石；',
-      '背货包的「商」字小人就是在途商队。',
-      '后端开放 /api/* 只读查询接口，/api/openapi.json 列出清单。'
-    ];
-    const gap = Math.min(26, (ph - 46) / lines.length);
-    ctx.font = font(small ? 10 : 12);
-    ctx.fillStyle = '#dcdee6';
-    for (let i = 0; i < lines.length; i++)
-      ctx.fillText(lines[i], x0 + (small ? 14 : 24), y0 + 52 + i * gap);
   }
 
   // 烘焙精灵位图：色块绘制只做一次，之后每帧一次 drawImage
