@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>殖民地模拟 v0.0.1.alpha.1 · 浏览器前端</title>
+<meta name="theme-color" content="#121622">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b0e17; color: #e7e9f0;
+         font: 14px "WenQuanYi Micro Hei", "Microsoft YaHei", system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+           padding: 8px 12px; background: #121622; border-bottom: 1px solid #262b3a; }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; color: #ffe678; }
+  select, button { background: #1d2231; color: #dfe2ec; border: 1px solid #3a4154;
+                   border-radius: 5px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: #6d7896; }
+  #status { margin-left: auto; font-size: 12px; color: #9aa1b5; }
+  main { padding: 0; }
+  #view { display: block; width: 100vw; height: calc(100vh - 53px);
+          height: calc(100dvh - 53px); background: #0c101c;
+          image-rendering: pixelated; cursor: crosshair;
+          touch-action: none; -webkit-user-select: none; user-select: none; }
+  @media (max-width: 560px) {
+    header { gap: 6px; padding: 6px 8px; }
+    header h1 { font-size: 13px; margin-right: 4px; }
+    select, button { padding: 4px 7px; font-size: 12px; }
+    #status { width: 100%; margin-left: 0; }
+  }
+  footer { position: fixed; bottom: 6px; left: 12px; font-size: 11px; color: #6d7488; }
+</style>
+</head>
+<body>
+<header>
+  <h1>殖民地模拟 · 插件化前端</h1>
+  <select id="source" title="帧源插件"></select>
+  <button id="pause">暂停</button>
+  <button id="zoomOut">－</button>
+  <button id="zoomIn">＋</button>
+  <button id="help">帮助</button>
+  <button id="debug">调试</button>
+  <button id="charts">统计图</button>
+  <button id="found" title="点地图选址，在全局大陆上开辟新殖民地">建据点</button>
+  <button id="focus" title="依次聚焦各殖民地">切据点</button>
+  <span id="status">初始化中…</span>
+</header>
+<main><canvas id="view"></canvas></main>
+<footer><span id="ver">v0.0.1.alpha.1</span> · 拖拽平移 · 点按选人 · 双指/滚轮缩放 · 建据点后点地图选址 · H 帮助 · F3 调试 · G 统计图</footer>
+<!-- 前后端结构：帧来自 WebSocket /ws（HTTP /api/frame 为回退），无浏览器内核心 -->
+<script type="module" src="app.js"></script>
+</body>
+</html>

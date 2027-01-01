@@ -1,0 +1,1031 @@
+// ============================================================
+// server.cpp —— 前后端结构的 C++ 后端服务（零第三方依赖）
+//
+// 双通道：
+//   WebSocket /ws —— 主路径：单连接双向，服务端 30Hz 主动推增量帧，
+//                     客户端上行命令，无需轮询握手开销。
+//   HTTP  /api/* —— 兼容/回退路径：轮询帧、健康检查、管理员、静态托管。
+//
+// 职责：
+//   - 服务端自走时钟（App::advance），客户端帧率不参与模拟
+//   - 会话隔离（SessionRegistry）与命令限流
+//   - 静态握手（全图地形/小地图）+ 增量帧
+//   - 托管浏览器静态文件，一个端口即可完整游玩
+//
+// 仅依赖 POSIX socket（Linux / macOS）；Windows 需换用 Winsock。
+// ============================================================
+#include "NetworkFrontend.hpp"
+#include "ws.hpp"
+#include <col/App.hpp>
+#include <col/Frontend.hpp>
+#include <col/FrameDelta.hpp>
+#include <col/capi.h>
+#include <col/Version.hpp>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <chrono>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   // 部分 bionic 老版本未定义
+#endif
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace col;
+
+namespace {
+
+volatile sig_atomic_t g_running = 1;
+void onSig(int) { g_running = 0; }
+
+uint64_t wallMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+struct Request {
+    std::string method, path, query, body, rawHead;
+    std::string adminToken;
+};
+struct Response {
+    int code = 200;
+    std::string type = "application/json; charset=utf-8";
+    std::string body = "{}";
+};
+
+// 轻量 JSON 数值提取：只解析 body 里的 "key":number，避免引入 JSON 库
+double jsonNum(const std::string& s, const char* key, double def = 0) {
+    const std::string pat = std::string("\"") + key + "\"";
+    const size_t p = s.find(pat);
+    if (p == std::string::npos) return def;
+    size_t q = s.find(':', p + pat.size());
+    if (q == std::string::npos) return def;
+    ++q;
+    while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str() + q, &end);
+    return end == s.c_str() + q ? def : v;
+}
+std::string qval(const std::string& q, const char* key) {
+    const std::string pat = std::string(key) + "=";
+    size_t p = q.find(pat);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    const size_t e = q.find('&', p);
+    return q.substr(p, e == std::string::npos ? std::string::npos : e - p);
+}
+// 在 JSON 对象开头插入 "type":"xxx",（复用 handshakeToJson / frameToDeltaJson 的输出）
+std::string tagJson(const std::string& json, const char* type) {
+    if (json.size() < 2 || json.front() != '{') return json;
+    return std::string("{\"type\":\"") + type + "\"," + json.substr(1);
+}
+
+// 降频字段周期：按推帧率换算成固定 Hz（meta 8 / dots 5 / log 2 / stats 1）
+struct FieldPeriods { int meta = 4, dots = 6, log = 15, stats = 30; };
+static FieldPeriods periodsFor(int fps) {
+    FieldPeriods p;
+    p.meta = std::max(1, (fps + 4) / 8);
+    p.dots = std::max(1, (fps + 2) / 5);
+    p.log  = std::max(1, (fps + 1) / 2);
+    p.stats = fps;   // 统计通道约 1Hz（历史采样本身 0.5Hz）
+    return p;
+}
+
+// ---------- 开放 API 的 JSON 构造 ----------
+std::string jesc(const std::string& s) {
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            default:
+                if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+                else o += static_cast<char>(c);
+        }
+    }
+    return o + "\"";
+}
+template <class T> void kv(std::string& o, const char* k, T v, bool first = false) {
+    if (!first) o += ',';
+    o += jesc(k); o += ':';
+    if constexpr (std::is_same_v<T, bool>) o += v ? "true" : "false";
+    else o += std::to_string(v);
+}
+void kvs(std::string& o, const char* k, const std::string& v, bool first = false) {
+    if (!first) o += ',';
+    o += jesc(k); o += ':'; o += jesc(v);
+}
+
+// 单个居民详情
+std::string agentJson(const Sim& sim, int id) {
+    if (id < 0 || id >= sim.ag.cap) return "null";
+    std::string o = "{";
+    kv(o, "id", id, true);
+    kv(o, "alive", sim.ag.alive[id] != 0);
+    kv(o, "x", sim.ag.x[id]); kv(o, "y", sim.ag.y[id]);
+    kv(o, "age", sim.ageOf(id));
+    kv(o, "ageDays", sim.ageOf(id) / DAY_LEN);
+    kv(o, "elder", sim.isElder(id));
+    kv(o, "lifeSpanDays", sim.lifeSpanOf(id) / DAY_LEN);
+    kv(o, "model", sim.ag.look[id] % 8);
+    kv(o, "beh", static_cast<int>(sim.ag.beh[id]));
+    kvs(o, "behName", behName(static_cast<Beh>(sim.ag.beh[id])));
+    kv(o, "hunger", sim.ag.hunger[id]); kv(o, "thirst", sim.ag.thirst[id]);
+    kv(o, "fatigue", sim.ag.fatigue[id]); kv(o, "health", sim.ag.health[id]);
+    kv(o, "happiness", sim.ag.happiness[id]);
+    kv(o, "hut", sim.ag.hut[id]);
+    return o + "}";
+}
+
+// 已开放的 HTTP 接口清单（自描述，供 /api/openapi.json）
+std::string openApiJson() {
+    static const char* eps[] = {
+        "/api/health", "/api/version", "/api/config", "/api/commands", "/api/openapi.json",
+        "/api/state", "/api/stats", "/api/diagnostics", "/api/decree", "/api/log",
+        "/api/agents", "/api/agents/{id}", "/api/history", "/api/snapshot",
+        "/api/terrain", "/api/colonies", "/api/colonies/{id}", "/api/climate",
+        "/api/join", "/api/handshake", "/api/frame", "/api/command", "/api/admin"
+    };
+    std::string o = "{\"service\":\"colony-sim\",\"protocol\":\"colony/2\",";
+    o += "\"version\":" + jesc(COLONY_VERSION) + ",\"endpoints\":[";
+    for (size_t i = 0; i < sizeof(eps) / sizeof(eps[0]); ++i) {
+        if (i) o += ',';
+        o += jesc(eps[i]);
+    }
+    o += "],\"websocket\":\"/ws\",\"notes\":\"GET 只读；POST /api/command 与 /api/admin 为写操作\"}";
+    return o;
+}
+
+struct Client {
+    int fd = -1;
+    uint64_t sid = 0;
+    uint64_t since = 0;             // 上次已推帧序号
+    bool ready = false;             // 101 握手完成
+    std::string inBuf;              // 未完成解析的字节
+    std::string fragBuf;            // 分片消息累积
+    uint8_t fragOp = 0;
+    std::string outBuf;             // 未完成发送的 WS 帧字节（保持帧边界完整）
+    size_t outOff = 0;              // 已发送偏移，避免每次 erase(0,n) 的 O(n²) 拷贝
+    uint64_t lastResyncMs = 0;
+};
+
+class Server {
+public:
+    bool start(int port, const AppOptions& opt, const std::string& webRoot,
+               const std::string& adminToken, int fps = 30, bool allowLan = false) {
+        webRoot_ = webRoot;
+        adminToken_ = adminToken;
+        const int clamped = std::clamp(fps, 1, 60);
+        frameIntervalMs_ = 1000 / clamped;
+        periods_ = periodsFor(clamped);
+        // 无 admin token = 本地/单用户模式（Termux 默认）：开放管理员命令；
+        // 设置了 token = 多用户/公网模式：WS 侧只放行观赛型白名单。
+        openAdmin_ = adminToken_.empty();
+        AppOptions o = opt;
+        o.frontend = "net";
+        o.networkMode = true;
+        o.headless = true;
+        if (!app_.init(o)) {
+            std::fprintf(stderr, "核心初始化失败%s%s\n",
+                         o.loadPath.empty() ? "" : "（载入存档失败: ",
+                         o.loadPath.empty() ? "" : (o.loadPath + "）").c_str());
+            return false;
+        }
+        net_ = dynamic_cast<NetworkFrontend*>(app_.frontend.get());
+        if (!net_) { std::fprintf(stderr, "net 前端未注册\n"); return false; }
+        net_->setSessions(&sessions_);
+
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) return false;
+        int on = 1;
+        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        // 无 token 的本地单用户模式默认只听回环，避免同网段任意设备取得管理员权限；
+        // 需要局域网访问时显式给 --allow-lan（建议同时配 --admin-token）。
+        addr.sin_addr.s_addr = htonl((adminToken_.empty() && !allowLan)
+                                     ? INADDR_LOOPBACK : INADDR_ANY);
+        bindAddr_ = (addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+                    ? "127.0.0.1 (仅本机)" : "0.0.0.0 (所有接口)";
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+            std::perror("bind"); return false;
+        }
+        if (::listen(fd_, 64) < 0) { std::perror("listen"); return false; }
+        port_ = port;
+        return true;
+    }
+
+    void run() {
+        std::printf("殖民地模拟 %s 后端已启动: http://127.0.0.1:%d  (WebSocket /ws, 会话上限 %d, 帧 %dHz, 差分传输)\n"
+                    "  监听 %s · %s\n",
+                    COLONY_VERSION, port_, MAX_SESSIONS, 1000 / frameIntervalMs_,
+                    bindAddr_.c_str(),
+                    openAdmin_ ? "本地单用户模式（管理员命令无需 token）" : "多用户模式(管理员需 token)");
+        std::fflush(stdout);
+        auto last = std::chrono::steady_clock::now();
+        while (g_running) {
+            // 监听 fd + 所有 WS 连接；每轮 5ms 超时保证模拟时钟稳定
+            std::vector<pollfd> pfds;
+            pfds.push_back(pollfd{fd_, POLLIN, 0});
+            for (const auto& c : clients_) pfds.push_back(pollfd{c.fd, POLLIN, 0});
+            ::poll(pfds.data(), pfds.size(), 5);
+
+            if (pfds[0].revents & POLLIN) acceptOnce();
+            for (size_t i = 1; i < pfds.size(); ++i)
+                if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    if (pfds[i].revents & POLLIN) readClient(pfds[i].fd);
+                    if (pfds[i].revents & (POLLHUP | POLLERR)) closeClient(pfds[i].fd);
+                }
+
+            const auto now = std::chrono::steady_clock::now();
+            const float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
+            last = now;
+            const uint64_t ms = wallMs();
+            net_->setNowMs(ms);
+            app_.poll();          // 消费各会话上行命令（App::apply 唯一执行点）
+            app_.advance(dt);     // 服务端时钟自走，与客户端帧率无关
+            if (ms - lastFrameMs_ >= static_cast<uint64_t>(frameIntervalMs_)) {
+                ++seq_; lastFrameMs_ = ms; pushFrames(ms);
+            }
+            if (ms - lastExpire_ >= 5000) { sessions_.expire(ms); lastExpire_ = ms; dropStaleClients(ms); }
+            flushAll();   // 续发上一轮 EAGAIN 残留的字节
+        }
+    }
+
+    void stop() {
+        for (auto& c : clients_) if (c.fd >= 0) ::close(c.fd);
+        clients_.clear();
+        if (fd_ >= 0) ::close(fd_);
+        app_.shutdown();
+    }
+
+private:
+    App app_;
+    SessionRegistry sessions_;
+    NetworkFrontend* net_ = nullptr;
+    int fd_ = -1, port_ = 0;
+    uint64_t seq_ = 0;
+    uint64_t lastFrameMs_ = 0, lastExpire_ = 0, startMs_ = wallMs();
+    std::string webRoot_, adminToken_, bindAddr_;
+    std::vector<Client> clients_;
+    int frameIntervalMs_ = 33;      // 推帧间隔（--fps 可调，Termux 默认 15）
+    FieldPeriods periods_;
+    bool openAdmin_ = false;
+    uint64_t lastAdminMs_ = 0, lastColonyMs_ = 0;
+    // 只读 API 的轻量令牌桶：防止刷接口拖慢模拟时钟，阈值远高于正常前端用量
+    uint64_t apiWindowMs_ = 0;
+    int apiTokens_ = 240;
+    bool apiRateOk(uint64_t ms) {
+        if (ms - apiWindowMs_ >= 1000) { apiWindowMs_ = ms; apiTokens_ = 240; }
+        if (apiTokens_ <= 0) return false;
+        --apiTokens_;
+        return true;
+    }
+
+    static void sendAll(int fd, const std::string& s) {
+        size_t off = 0;
+        while (off < s.size()) {
+            const ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+            if (n > 0) { off += static_cast<size_t>(n); continue; }
+            if (n < 0 && (errno == EINTR)) continue;
+            break;   // EAGAIN / EPIPE：交给上层按丢弃处理
+        }
+    }
+    static void setNonBlocking(int fd) {
+        const int fl = ::fcntl(fd, F_GETFL, 0);
+        ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    // ---------- 连接建立 ----------
+    void acceptOnce() {
+        const int c = ::accept(fd_, nullptr, nullptr);
+        if (c < 0) return;
+        timeval tv{0, 120000};  // 120ms 收包上限，避免拖慢模拟循环
+        ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string raw;
+        char buf[8192];
+        size_t headerEnd = std::string::npos;
+        size_t needBody = 0;
+        for (int tries = 0; tries < 16; ++tries) {
+            const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<size_t>(n));
+            if (raw.size() > MAX_HTTP_RAW) {   // 累积收包硬上限，防慢速膨胀
+                Response big; big.code = 413; big.body = "{\"error\":\"payload too large\"}";
+                sendResponse(c, big); ::close(c); return;
+            }
+            if (headerEnd == std::string::npos) {
+                headerEnd = raw.find("\r\n\r\n");
+                if (headerEnd != std::string::npos) {
+                    headerEnd += 4;
+                    const size_t cl = raw.find("Content-Length:");
+                    if (cl == std::string::npos) {
+                        const size_t cl2 = raw.find("content-length:");
+                        if (cl2 != std::string::npos) needBody = std::strtoul(raw.c_str() + cl2 + 15, nullptr, 10);
+                    } else needBody = std::strtoul(raw.c_str() + cl + 15, nullptr, 10);
+                }
+            }
+            if (headerEnd != std::string::npos && raw.size() >= headerEnd + needBody) break;
+        }
+        if (headerEnd == std::string::npos) { ::close(c); return; }
+        if (needBody > MAX_HTTP_BODY) {
+            Response big; big.code = 413; big.body = "{\"error\":\"body too large\"}";
+            sendResponse(c, big); ::close(c); return;
+        }
+        const std::string head = raw.substr(0, headerEnd);
+        const std::string body = raw.substr(headerEnd, std::min(needBody, raw.size() - headerEnd));
+        const Request req = parse(head, body);
+
+        if (req.path == "/ws" && colony_ws::isUpgrade(head)) {
+            const std::string resp = colony_ws::upgradeResponse(head);
+            if (resp.empty()) { ::close(c); return; }
+            sendAll(c, resp);
+            setNonBlocking(c);
+            Client cl;
+            cl.fd = c; cl.ready = true;
+            // WS 连接即会话：自动 join 并推送 hello + 静态握手
+            Session* s = sessions_.create(wallMs());
+            if (!s) {
+                sendAll(c, colony_ws::encode(colony_ws::Text, "{\"type\":\"error\",\"code\":\"session_limit\"}"));
+                ::close(c); return;
+            }
+            s->viewport.camX = app_.sim.world.camp.x;
+            s->viewport.camY = app_.sim.world.camp.y;
+            s->viewport.zoom = 2;
+            s->viewport.hx = 24; s->viewport.hy = 24;
+            s->clampViewport();
+            cl.sid = s->id;
+            clients_.push_back(cl);
+            sendAll(c, colony_ws::encode(colony_ws::Text,
+                "{\"type\":\"hello\",\"sid\":" + std::to_string(s->id)
+                + ",\"seq\":" + std::to_string(seq_)
+                + ",\"tick\":" + std::to_string(app_.tickCount())
+                + ",\"terrainRevision\":" + std::to_string(app_.terrainRevision()) + "}"));
+            s->terrainRevision = app_.terrainRevision();
+            sendAll(c, colony_ws::encode(colony_ws::Text,
+                tagJson(handshakeToJson(app_.sim, app_.terrainRevision()), "handshake")));
+            return;
+        }
+        if (req.method == "OPTIONS" || req.path == "/ws") {
+            Response r;
+            if (req.method == "OPTIONS") r.code = 204;
+            else { r.code = 400; r.body = "{\"error\":\"expected websocket upgrade\"}"; }
+            sendResponse(c, r);
+            ::close(c);
+            return;
+        }
+        sendResponse(c, route(req));
+        ::close(c);
+    }
+
+    static Request parse(const std::string& head, const std::string& body) {
+        Request r;
+        r.body = body;
+        r.rawHead = head;
+        const size_t eol = head.find("\r\n");
+        const std::string line = eol == std::string::npos ? head : head.substr(0, eol);
+        size_t p = 0;
+        auto word = [&](std::string& out) {
+            const size_t q = line.find(' ', p);
+            out = q == std::string::npos ? line.substr(p) : line.substr(p, q - p);
+            p = q == std::string::npos ? line.size() : q + 1;
+        };
+        word(r.method); word(r.path);
+        const size_t q = r.path.find('?');
+        if (q != std::string::npos) { r.query = r.path.substr(q + 1); r.path.resize(q); }
+        r.adminToken = colony_ws::headerValue(head, "X-Admin-Token");
+        return r;
+    }
+
+    void sendResponse(int c, const Response& r) {
+        const char* reason = "Bad Request";
+        switch (r.code) {
+            case 200: reason = "OK"; break;
+            case 204: reason = "No Content"; break;
+            case 400: reason = "Bad Request"; break;
+            case 403: reason = "Forbidden"; break;
+            case 404: reason = "Not Found"; break;
+            case 405: reason = "Method Not Allowed"; break;
+            case 413: reason = "Payload Too Large"; break;
+            case 429: reason = "Too Many Requests"; break;
+            case 500: reason = "Internal Server Error"; break;
+            case 503: reason = "Service Unavailable"; break;
+            default: break;
+        }
+        std::string h = "HTTP/1.1 " + std::to_string(r.code) + " " + reason + "\r\n";
+        h += "Content-Type: " + r.type + "\r\n";
+        h += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
+        h += "Access-Control-Allow-Origin: *\r\n";
+        h += "Access-Control-Allow-Headers: Content-Type, X-Admin-Token\r\n";
+        h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        h += "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+        ::send(c, h.data(), h.size(), 0);
+        if (!r.body.empty()) ::send(c, r.body.data(), r.body.size(), 0);
+    }
+
+    // ---------- WebSocket 读 ----------
+    Client* findClient(int fd) {
+        for (auto& c : clients_) if (c.fd == fd) return &c;
+        return nullptr;
+    }
+    void closeClient(int fd) {
+        for (auto it = clients_.begin(); it != clients_.end(); ++it)
+            if (it->fd == fd) { ::close(fd); clients_.erase(it); return; }
+    }
+    void readClient(int fd) {
+        Client* c = findClient(fd);
+        if (!c) return;
+        char buf[16384];
+        for (int guard = 0; guard < 32; ++guard) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                if (n == 0) closeClient(fd);
+                return;
+            }
+            c->inBuf.append(buf, static_cast<size_t>(n));
+            if (c->inBuf.size() > MAX_WS_MESSAGE * 2) { closeClient(fd); return; }
+            colony_ws::Message m;
+            size_t used = 0;
+            int rc;
+            while ((rc = colony_ws::parse(c->inBuf, m, used)) == 1) {
+                (void)used;
+                if (!onWsMessage(c, m)) { closeClient(fd); return; }
+                c = findClient(fd);            // 回调可能已关闭连接
+                if (!c) return;
+            }
+            if (rc < 0) { closeClient(fd); return; }
+        }
+    }
+
+    bool onWsMessage(Client* c, const colony_ws::Message& m) {
+        switch (m.opcode) {
+            case colony_ws::Ping:
+                sendAll(c->fd, colony_ws::encode(colony_ws::Pong, m.payload));
+                return true;
+            case colony_ws::Pong:  return true;
+            case colony_ws::Close: return false;
+            case colony_ws::Binary: return true;   // 命令一律走文本帧
+            case colony_ws::Text:
+            case colony_ws::Continuation:
+                break;
+            default: return true;
+        }
+        // 分片累积
+        if (!m.fin) {
+            if (m.opcode != colony_ws::Continuation) { c->fragOp = m.opcode; c->fragBuf.clear(); }
+            c->fragBuf += m.payload;
+            if (c->fragBuf.size() > MAX_WS_MESSAGE) return false;
+            return true;
+        }
+        std::string payload = m.payload;
+        if (m.opcode == colony_ws::Continuation) {
+            payload = c->fragBuf + payload;
+            c->fragBuf.clear();
+            if (c->fragOp != colony_ws::Text) return true;
+        }
+        if (payload.size() > MAX_WS_MESSAGE) return false;
+        handleWsCommand(c, payload);
+        return true;
+    }
+
+    void wsSend(Client* c, const std::string& json) {
+        // WebSocket 是流式协议：帧头+payload 绝不能只发一半。
+        // 用每连接有界发送队列保存未发完的字节，下一轮 POLL 周期续发；
+        // 队列超上限说明客户端太慢，直接断开（前端 2 秒自动重连，好过静默假死）。
+        const std::string frame = colony_ws::encode(colony_ws::Text, json);
+        if (c->outBuf.size() - c->outOff + frame.size() > 512 * 1024) { closeClient(c->fd); return; }
+        if (c->outOff > 0 && c->outOff == c->outBuf.size()) { c->outBuf.clear(); c->outOff = 0; }
+        else if (c->outOff > 64 * 1024) { c->outBuf.erase(0, c->outOff); c->outOff = 0; }
+        c->outBuf += frame;
+        flushClient(c->fd);
+    }
+    void flushClient(int fd) {
+        Client* c = findClient(fd);
+        if (!c || c->outOff >= c->outBuf.size()) {
+            if (c) { c->outBuf.clear(); c->outOff = 0; }
+            return;
+        }
+        size_t budget = 256 * 1024;   // 单次循环上限，避免饿死模拟时钟
+        while (c->outOff < c->outBuf.size() && budget > 0) {
+            const size_t rest = c->outBuf.size() - c->outOff;
+            const size_t chunk = std::min(budget, rest);
+            const ssize_t n = ::send(fd, c->outBuf.data() + c->outOff, chunk, MSG_NOSIGNAL);
+            if (n > 0) { c->outOff += static_cast<size_t>(n); budget -= static_cast<size_t>(n); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            closeClient(fd); return;
+        }
+    }
+    void flushAll() {
+        std::vector<int> fds;
+        for (const auto& c : clients_) fds.push_back(c.fd);
+        for (int fd : fds) flushClient(fd);
+    }
+
+    void handleWsCommand(Client* c, const std::string& payload) {
+        const uint64_t ms = wallMs();
+        Session* s = sessions_.get(c->sid, ms);
+        if (!s) { wsSend(c, "{\"type\":\"error\",\"code\":\"bad_session\"}"); return; }
+        // resync 是差分流的恢复信号，不占用常规命令额度（丢帧时往往正在高频操作），
+        // 但用独立的 1 秒冷却防止被当作关键帧放大器。
+        const double tp = jsonNum(payload, "type", 0);
+        if (jsonNum(payload, "resync", 0) == 1) {
+            if (ms - s->lastResyncMs < 1000) {
+                wsSend(c, "{\"type\":\"error\",\"code\":\"resync_cooldown\"}"); return;
+            }
+            s->lastResyncMs = ms;
+            if (s->delta) s->delta->reset();
+            c->since = 0;
+            wsSend(c, "{\"type\":\"resync_ack\"}");
+            return;
+        }
+        if (tp == 0 && payload.find("\"type\":\"ping\"") != std::string::npos) {
+            wsSend(c, "{\"type\":\"pong\"}"); return;
+        }
+        if (!s->rateOk(ms)) { wsSend(c, "{\"type\":\"error\",\"code\":\"rate_limit\"}"); return; }
+        Command cmd;
+        cmd.type = static_cast<Cmd>(static_cast<int>(tp));
+        cmd.a = static_cast<float>(jsonNum(payload, "a", 0));
+        cmd.b = static_cast<float>(jsonNum(payload, "b", 0));
+        cmd.i = static_cast<int>(jsonNum(payload, "i", 0));
+        cmd.j = static_cast<int>(jsonNum(payload, "j", 0));
+        cmd.k = static_cast<int>(jsonNum(payload, "k", 0));
+        if (!validateCommand(cmd, openAdmin_)) {
+            wsSend(c, "{\"type\":\"error\",\"code\":\"invalid_command\"}"); return;
+        }
+        // 本地单用户模式（无 token）放行管理员命令；多用户模式须走 /api/admin + token
+        net_->enqueue(c->sid, cmd, openAdmin_);
+    }
+
+    // ---------- 服务端主动推帧 ----------
+    void pushFrames(uint64_t ms) {
+        // fd 快照：wsSend 可能因背压关闭连接，不能持有容器引用/迭代器
+        std::vector<int> fds;
+        for (const auto& c : clients_) fds.push_back(c.fd);
+        for (int fd : fds) {
+            Client* c = findClient(fd);
+            if (!c || !c->ready) continue;
+            Session* s = sessions_.get(c->sid, ms);   // 顺带 touch lastSeenMs
+            if (!s) { closeClient(fd); continue; }
+            if (s->terrainRevision != app_.terrainRevision()) {
+                s->terrainRevision = app_.terrainRevision();
+                c->since = 0;
+                wsSend(c, "{\"type\":\"rehandshake\",\"terrainRevision\":"
+                       + std::to_string(app_.terrainRevision()) + "}");
+                c = findClient(fd);
+                if (!c) continue;
+                wsSend(c, tagJson(handshakeToJson(app_.sim, app_.terrainRevision()), "handshake"));
+                c = findClient(fd);
+                if (!c) continue;
+            }
+            // 新连接 / 重握手后的首帧强制全量，避免前端合成出空 meta 骨架
+            const bool first = (c->since == 0);
+            // 周期由 --fps 换算，保证 meta≈8Hz / dots≈5Hz / log≈2Hz
+            DeltaFlags fl;
+            fl.meta = first || (seq_ % periods_.meta == 0);
+            fl.dots = first || (seq_ % periods_.dots == 0);
+            fl.log  = first || (seq_ % periods_.log == 0);
+            fl.stats = first || (seq_ % periods_.stats == 0);
+            Frame f = app_.makeFrame(*s, seq_);
+            if (!s->delta) s->delta = std::make_shared<DeltaFrameState>();
+            if (first) s->delta->reset();
+            const DeltaPacket pkt = computeDelta(f, *s->delta);
+            wsSend(c, tagJson(frameToDeltaJson(f, fl, &pkt), "frame"));
+            c = findClient(fd);
+            if (!c) continue;
+            c->since = seq_;
+            s->lastSeq = seq_;
+        }
+    }
+    void dropStaleClients(uint64_t ms) {
+        std::vector<int> fds;
+        for (const auto& c : clients_) fds.push_back(c.fd);
+        for (int fd : fds) {
+            Client* c = findClient(fd);
+            if (c && !sessions_.get(c->sid, ms)) closeClient(fd);
+        }
+    }
+
+    // ---------- HTTP 兼容路径 ----------
+    Response route(const Request& req) {
+        Response res;
+        if (req.method == "OPTIONS") { res.code = 204; res.body.clear(); return res; }
+        const uint64_t ms = wallMs();
+        const std::string& path = req.path;
+
+        // ---------- 开放 API（只读查询面） ----------
+        if (path.rfind("/api/", 0) == 0 && req.method != "POST" && !apiRateOk(ms)) {
+            res.code = 429; res.body = "{\"error\":\"api rate limit\"}"; return res;
+        }
+        if (path == "/api/openapi.json") {
+            res.body = openApiJson(); return res;
+        }
+        if (path == "/api/version") {
+            res.body = "{\"version\":" + jesc(COLONY_VERSION)
+                + ",\"protocol\":\"colony/2\",\"frameVersion\":"
+                + std::to_string(FRAME_PROTOCOL_VERSION) + ",\"service\":\"colony_server\"}";
+            return res;
+        }
+        if (path == "/api/config") {
+            char b[1024];
+            std::snprintf(b, sizeof(b),
+                "{\"world\":{\"w\":%d,\"h\":%d},\"tile\":{\"w\":%d,\"h\":%d,\"elevPx\":%d},"
+                "\"agents\":{\"max\":%d,\"capDefault\":%d},\"tick\":{\"dt\":%.5f,\"dayLen\":%.1f},"
+                "\"history\":{\"sampleTicks\":%d,\"capacity\":%d},"
+                "\"council\":{\"cooldown\":%.1f,\"decreeDuration\":%.1f},"
+                "\"limits\":{\"viewportHalf\":%d,\"ticksPerCommand\":%d,\"wsMessage\":%zu}}",
+                WORLD_W, WORLD_H, TILE_W, TILE_H, ELEV_PX,
+                MAX_AGENTS, AGENT_CAP_DEFAULT, SIM_DT, DAY_LEN,
+                HISTORY_SAMPLE_TICKS, HISTORY_CAPACITY,
+                COUNCIL_COOLDOWN, DECREE_DURATION,
+                MAX_VIEWPORT_HALF, MAX_TICKS_PER_COMMAND, MAX_WS_MESSAGE);
+            res.body = b; return res;
+        }
+        if (path == "/api/commands") {
+            std::string o = "{\"count\":" + std::to_string(static_cast<int>(Cmd::COUNT))
+                + ",\"commands\":[";
+            for (int i = 0; i < static_cast<int>(Cmd::COUNT); ++i) {
+                if (i) o += ',';
+                o += "{\"id\":" + std::to_string(i) + ",\"name\":"
+                   + jesc(cmdName(static_cast<Cmd>(i))) + ",\"networkAllowed\":"
+                   + (networkCommandAllowed(static_cast<Cmd>(i)) ? "true" : "false") + "}";
+            }
+            res.body = o + "]}"; return res;
+        }
+        if (path == "/api/state") {
+            const Sim& s = app_.sim;
+            std::string o = "{";
+            kv(o, "day", s.day, true);
+            kv(o, "time", s.time); kv(o, "dayFrac", s.dayFrac());
+            kvs(o, "clock", s.clockStr());
+            kvs(o, "dateLabel", "第 " + std::to_string(s.day) + " 天 · " + s.clockStr());
+            kv(o, "elapsedDays", s.time / DAY_LEN);
+            kv(o, "paused", s.paused); kv(o, "speed", s.speedMul);
+            kv(o, "pop", s.stats.pop); kv(o, "elders", s.stats.elders);
+            kv(o, "births", s.stats.births); kv(o, "deaths", s.stats.deaths);
+            kv(o, "deathsHunger", s.stats.deathsHunger);
+            kv(o, "deathsThirst", s.stats.deathsThirst);
+            kv(o, "deathsAge", s.stats.deathsAge);
+            kv(o, "huts", s.hutCount); kv(o, "happy", s.stats.avgHappy);
+            kv(o, "food", s.world.stock.food); kv(o, "wood", s.world.stock.wood);
+            kv(o, "stone", s.world.stock.stone);
+            kv(o, "decree", static_cast<int>(s.decree.type));
+            kvs(o, "decreeName", decreeName(s.decree.type));
+            kv(o, "decreeRemain", s.decree.remain);
+            kv(o, "meetings", s.decree.meetings);
+            o += ",\"behaviors\":{";
+            for (size_t k = 0; k < s.stats.behCounts.size(); ++k) {
+                if (k) o += ',';
+                o += jesc(behName(static_cast<Beh>(k))) + ":"
+                   + std::to_string(s.stats.behCounts[k]);
+            }
+            o += "}}";
+            res.body = o; return res;
+        }
+        if (path == "/api/stats") {
+            const Sim& s = app_.sim;
+            char b[1024];
+            std::snprintf(b, sizeof(b),
+                "{\"tick\":%llu,\"seq\":%llu,\"tickMs\":%.4f,\"evals\":%d,"
+                "\"pathQueue\":%zu,\"expansions\":%lld,\"fps\":%d,"
+                "\"sessions\":%zu,\"wsClients\":%zu,\"uptimeMs\":%llu,"
+                "\"historySamples\":%zu,\"historyCapacity\":%d,\"repairs\":%llu,"
+                "\"terrainRevision\":%llu}",
+                static_cast<unsigned long long>(app_.tickCount()),
+                static_cast<unsigned long long>(seq_), s.stats.tickMs, s.stats.evals,
+                s.pf.queue.size(), static_cast<long long>(s.pf.expansions),
+                1000 / frameIntervalMs_, sessions_.size(), clients_.size(),
+                static_cast<unsigned long long>(ms - startMs_),
+                s.history.size(), HISTORY_CAPACITY,
+                static_cast<unsigned long long>(s.guardRepairs),
+                static_cast<unsigned long long>(app_.terrainRevision()));
+            res.body = b; return res;
+        }
+        if (path == "/api/diagnostics") {
+            const Sim& s = app_.sim;
+            std::string o = "{\"healthy\":true,";
+            kv(o, "repairs", s.guardRepairs, true);
+            kv(o, "pop", s.stats.pop);
+            kv(o, "cap", s.ag.cap);
+            kv(o, "freeSlots", s.freeSlotCount());
+            kv(o, "historySamples", s.history.size());
+            kv(o, "councilCooldown", s.councilCooldown());
+            kv(o, "animPhase", s.animPhase());
+            kv(o, "sessions", sessions_.size());
+            kv(o, "wsClients", clients_.size());
+            kv(o, "uptimeMs", ms - startMs_);
+            kvs(o, "engineVersion", COLONY_VERSION);
+            res.body = o + "}"; return res;
+        }
+        if (path == "/api/decree") {
+            const Sim& s = app_.sim;
+            std::string o = "{";
+            kv(o, "type", static_cast<int>(s.decree.type), true);
+            kvs(o, "name", decreeName(s.decree.type));
+            kv(o, "remain", s.decree.remain);
+            kv(o, "participants", s.decree.participants);
+            kv(o, "meetings", s.decree.meetings);
+            kv(o, "cooldown", s.councilCooldown());
+            res.body = o + "}"; return res;
+        }
+        if (path == "/api/log") {
+            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 1, 200);
+            const Sim& s = app_.sim;
+            std::string o = "{\"count\":" + std::to_string(s.log.size()) + ",\"log\":[";
+            int first = 0;
+            for (auto it = s.log.rbegin(); it != s.log.rend() && first < lim; ++it, ++first) {
+                if (first) o += ',';
+                o += jesc(*it);
+            }
+            res.body = o + "]}"; return res;
+        }
+        if (path == "/api/history") {
+            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 0, HISTORY_CAPACITY);
+            res.body = historyToJson(app_.sim, lim); return res;
+        }
+        if (path == "/api/agents" || path.rfind("/api/agents/", 0) == 0) {
+            const Sim& s = app_.sim;
+            if (path.size() > 12) {
+                const int id = std::atoi(path.c_str() + 12);
+                if (id < 0 || id >= s.ag.cap) { res.code = 404; res.body = "{\"error\":\"no such agent\"}"; return res; }
+                res.body = agentJson(s, id); return res;
+            }
+            const int off = std::clamp(std::atoi(qval(req.query, "offset").c_str()), 0, MAX_AGENTS);
+            const int lim = std::clamp(static_cast<int>(std::strtol(qval(req.query, "limit").c_str(), nullptr, 10)), 1, 200);
+            std::string o = "{\"cap\":" + std::to_string(s.ag.cap)
+                + ",\"pop\":" + std::to_string(s.stats.pop)
+                + ",\"offset\":" + std::to_string(off)
+                + ",\"limit\":" + std::to_string(lim) + ",\"agents\":[";
+            int n = 0;
+            for (int i = off; i < s.ag.cap && n < lim; ++i, ++n) {
+                if (n) o += ',';
+                o += agentJson(s, i);
+            }
+            res.body = o + "]}"; return res;
+        }
+        if (path == "/api/terrain") {
+            const auto& t = app_.sim.world.terrain;
+            std::string o = "{\"genVersion\":" + std::to_string(t.genVersion)
+                + ",\"world\":{\"w\":" + std::to_string(WORLD_W) + ",\"h\":"
+                + std::to_string(WORLD_H) + "}";
+            kv(o, "landFraction", t.landFraction);
+            kv(o, "meanElevation", t.meanElevation);
+            kv(o, "riverTiles", t.riverTiles); kv(o, "riverSources", t.riverSources);
+            kv(o, "coastTiles", t.coastTiles); kv(o, "orphanTiles", t.orphanTiles);
+            kv(o, "landComponents", t.landComponents); kv(o, "connectedLand", t.connectedLand);
+            kv(o, "colonyCount", t.colonyCount);
+            kv(o, "colonyRadius", static_cast<int>(COLONY_RADIUS));
+            kv(o, "colonyMinGap", static_cast<int>(COLONY_MIN_GAP));
+            kv(o, "trees", t.trees); kv(o, "berries", t.berries); kv(o, "stones", t.stones);
+            o += ",\"biomes\":{";
+            for (size_t k = 0; k < t.biomeCounts.size(); ++k) {
+                if (k) o += ',';
+                o += jesc(biomeName(static_cast<Biome>(k))) + ":" + std::to_string(t.biomeCounts[k]);
+            }
+            res.body = o + "}}"; return res;
+        }
+        if (path == "/api/climate") {
+            res.body = app_.sim.climateJson(); return res;
+        }
+        if (path == "/api/colonies") {
+            if (req.method == "POST") {
+                if (ms - lastColonyMs_ < 500) {
+                    res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
+                }
+                const int x = static_cast<int>(jsonNum(req.body, "x", -1));
+                const int y = static_cast<int>(jsonNum(req.body, "y", -1));
+                Command c; c.type = Cmd::FoundColony;
+                c.a = static_cast<float>(x); c.b = static_cast<float>(y);
+                if (!validateCommand(c, true)) {
+                    res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid coordinates\"}"; return res;
+                }
+                const int before = app_.sim.world.colonyCount();
+                app_.apply(c, nullptr, true);
+                const int after = app_.sim.world.colonyCount();
+                lastColonyMs_ = ms;
+                if (after <= before) {
+                    res.code = 400;
+                    res.body = "{\"ok\":false,\"error\":\"site rejected\",\"reason\":"
+                        "\"需为可行走陆地、距已有据点足够远、与主殖民地连通、库存充足且原据点人数足够\"}";
+                    return res;
+                }
+                res.body = "{\"ok\":true,\"id\":" + std::to_string(app_.sim.world.activeColony)
+                    + ",\"count\":" + std::to_string(after) + "}";
+                return res;
+            }
+            res.body = app_.sim.coloniesJson(); return res;
+        }
+        if (path.rfind("/api/colonies/", 0) == 0) {
+            const int id = std::atoi(path.c_str() + 14);
+            const Colony* c = app_.sim.world.colony(id);
+            if (!c) { res.code = 404; res.body = "{\"error\":\"no such colony\"}"; return res; }
+            const Sim& s = app_.sim;
+            std::string o = "{\"id\":" + std::to_string(c->id);
+            kvs(o, "name", s.world.colonyName(c->id));
+            kv(o, "x", static_cast<int>(c->center.x)); kv(o, "y", static_cast<int>(c->center.y));
+            kv(o, "foundedDay", c->foundedDay); kv(o, "foundedTime", c->foundedTime);
+            kv(o, "tint", c->tint); kv(o, "pop", s.colonyPop(c->id));
+            kv(o, "active", s.world.activeColony == c->id);
+            // 据点范围内的资源与房屋（半径 = COLONY_RADIUS）
+            int trees = 0, berries = 0, stones = 0, huts = 0;
+            const int cx = static_cast<int>(c->center.x), cy = static_cast<int>(c->center.y);
+            for (int dy = -static_cast<int>(COLONY_RADIUS); dy <= static_cast<int>(COLONY_RADIUS); ++dy)
+                for (int dx = -static_cast<int>(COLONY_RADIUS); dx <= static_cast<int>(COLONY_RADIUS); ++dx) {
+                    const int nx = cx + dx, ny = cy + dy;
+                    if (!inWorld(nx, ny) || dx * dx + dy * dy > COLONY_RADIUS * COLONY_RADIUS) continue;
+                    const int t = tileIdx(nx, ny);
+                    if (s.world.res[t] == static_cast<uint8_t>(Res::Tree)) ++trees;
+                    else if (s.world.res[t] == static_cast<uint8_t>(Res::Berry)) ++berries;
+                    else if (s.world.res[t] == static_cast<uint8_t>(Res::Stone)) ++stones;
+                    if (s.world.building[t] == static_cast<uint8_t>(Building::Hut)) ++huts;
+                }
+            kv(o, "trees", trees); kv(o, "berries", berries);
+            kv(o, "stones", stones); kv(o, "huts", huts);
+            res.body = o + "}"; return res;
+        }
+        if (path == "/api/snapshot") {
+            // 完整离线帧格式（含静态地形/小地图），便于第三方直接可视化
+            Viewport vp;
+            vp.camX = app_.sim.world.camp.x; vp.camY = app_.sim.world.camp.y;
+            vp.zoom = 2; vp.hx = 24; vp.hy = 24;
+            clampViewport(vp);
+            res.body = frameToJson(buildFrame(app_.sim, vp));
+            return res;
+        }
+        if (path == "/api/health") {
+            char b[512];
+            std::snprintf(b, sizeof(b),
+                "{\"ok\":true,\"pop\":%d,\"tick\":%llu,\"seq\":%llu,\"tickMs\":%.3f,"
+                "\"version\":\"%s\",\"sessions\":%zu,\"wsClients\":%zu,\"fps\":%d,\"terrainRevision\":%llu,\"uptimeMs\":%llu}",
+                app_.sim.stats.pop, static_cast<unsigned long long>(app_.tickCount()),
+                static_cast<unsigned long long>(seq_), app_.sim.stats.tickMs,
+                COLONY_VERSION, sessions_.size(), clients_.size(), 1000 / frameIntervalMs_,
+                static_cast<unsigned long long>(app_.terrainRevision()),
+                static_cast<unsigned long long>(ms - startMs_));
+            res.body = b;
+            return res;
+        }
+        if (path == "/api/join") {
+            Session* s = sessions_.create(ms);
+            if (!s) { res.code = 503; res.body = "{\"error\":\"session limit\"}"; return res; }
+            s->viewport.camX = app_.sim.world.camp.x;
+            s->viewport.camY = app_.sim.world.camp.y;
+            s->viewport.zoom = 2;
+            s->viewport.hx = 24; s->viewport.hy = 24;
+            s->clampViewport();
+            res.body = "{\"sid\":" + std::to_string(s->id)
+                + ",\"seq\":" + std::to_string(seq_)
+                + ",\"tick\":" + std::to_string(app_.tickCount())
+                + ",\"terrainRevision\":" + std::to_string(app_.terrainRevision()) + "}";
+            return res;
+        }
+        if (path == "/api/handshake") {
+            Session* s = findSession(req, ms);
+            if (!s) { res.code = 400; res.body = "{\"error\":\"bad session\"}"; return res; }
+            s->terrainRevision = app_.terrainRevision();
+            res.body = handshakeToJson(app_.sim, app_.terrainRevision());
+            return res;
+        }
+        if (path == "/api/frame") {
+            Session* s = findSession(req, ms);
+            if (!s) { res.code = 400; res.body = "{\"error\":\"bad session\"}"; return res; }
+            const uint64_t since = std::strtoull(qval(req.query, "since").c_str(), nullptr, 10);
+            if (s->terrainRevision != app_.terrainRevision()) {
+                res.body = "{\"seq\":" + std::to_string(seq_)
+                    + ",\"rehandshake\":true,\"terrainRevision\":"
+                    + std::to_string(app_.terrainRevision()) + "}";
+                return res;
+            }
+            if (since == seq_) { res.body = "{\"seq\":" + std::to_string(seq_) + ",\"unchanged\":true}"; return res; }
+            const bool first = s->lastSeq == 0 || since == 0;
+            DeltaFlags fl;
+            fl.meta = first || (seq_ % periods_.meta == 0);
+            fl.dots = first || (seq_ % periods_.dots == 0);
+            fl.log  = first || (seq_ % periods_.log == 0);
+            fl.stats = first || (seq_ % periods_.stats == 0);
+            Frame f = app_.makeFrame(*s, seq_);
+            // HTTP 轮询是无状态请求-响应，客户端可能跳过任意多帧，
+            // 故始终返回全量快照；差分只用于有序连续的 WebSocket 流。
+            res.body = frameToDeltaJson(f, fl);
+            s->lastSeq = seq_;
+            return res;
+        }
+        if (path == "/api/command" && req.method == "POST") {
+            const uint64_t sid = static_cast<uint64_t>(jsonNum(req.body, "sid", 0));
+            Session* s = sessions_.get(sid, ms);
+            if (!s) { res.code = 400; res.body = "{\"ok\":false,\"error\":\"bad session\"}"; return res; }
+            if (!s->rateOk(ms)) { res.code = 429; res.body = "{\"ok\":false,\"error\":\"rate limit\"}"; return res; }
+            Command c;
+            c.type = static_cast<Cmd>(static_cast<int>(jsonNum(req.body, "type", 0)));
+            c.a = static_cast<float>(jsonNum(req.body, "a", 0));
+            c.b = static_cast<float>(jsonNum(req.body, "b", 0));
+            c.i = static_cast<int>(jsonNum(req.body, "i", 0));
+            c.j = static_cast<int>(jsonNum(req.body, "j", 0));
+            c.k = static_cast<int>(jsonNum(req.body, "k", 0));
+            if (!validateCommand(c, openAdmin_)) {
+                res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid command\"}"; return res;
+            }
+            net_->enqueue(sid, c, openAdmin_);
+            res.body = "{\"ok\":true}";
+            return res;
+        }
+        if (path == "/api/admin" && req.method == "POST") {
+            if (adminToken_.empty() || req.adminToken != adminToken_) {
+                res.code = 403; res.body = "{\"ok\":false,\"error\":\"forbidden\"}"; return res;
+            }
+            if (ms - lastAdminMs_ < 200) {
+                res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
+            }
+            Command c;
+            c.type = static_cast<Cmd>(static_cast<int>(jsonNum(req.body, "type", 0)));
+            c.i = static_cast<int>(jsonNum(req.body, "i", 0));
+            if (!validateCommand(c, true)) {
+                res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid command\"}"; return res;
+            }
+            app_.apply(c, nullptr, true);
+            lastAdminMs_ = ms;
+            res.body = "{\"ok\":true}";
+            return res;
+        }
+        if (path.rfind("/api/", 0) == 0) {
+            res.code = req.method == "GET" ? 404 : 405;
+            res.body = "{\"error\":\"unknown api endpoint\"}"; return res;
+        }
+        if (req.method == "GET") return staticFile(path, res);
+        res.code = req.method == "POST" ? 405 : 404;
+        res.body = "{\"error\":\"not found\"}";
+        return res;
+    }
+
+    Session* findSession(const Request& req, uint64_t ms) {
+        const uint64_t sid = std::strtoull(qval(req.query, "sid").c_str(), nullptr, 10);
+        return sid ? sessions_.get(sid, ms) : nullptr;
+    }
+
+    Response staticFile(const std::string& path, Response& res) {
+        std::string name = path == "/" ? "index.html" : path.substr(path[0] == '/' ? 1 : 0);
+        if (name.find("..") != std::string::npos || name.find('/') != std::string::npos
+            || name.find('\\') != std::string::npos) {
+            res.code = 404; res.body = "{\"error\":\"not found\"}"; return res;
+        }
+        const std::string full = webRoot_ + "/" + name;
+        FILE* f = std::fopen(full.c_str(), "rb");
+        if (!f) { res.code = 404; res.body = "{\"error\":\"not found\"}"; return res; }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        res.body.resize(n > 0 ? static_cast<size_t>(n) : 0);
+        if (!res.body.empty() && std::fread(res.body.data(), 1, res.body.size(), f) != res.body.size())
+            res.body.clear();
+        std::fclose(f);
+        if (name.size() >= 3 && name.substr(name.size() - 3) == ".js") res.type = "text/javascript; charset=utf-8";
+        else if (name.size() >= 5 && name.substr(name.size() - 5) == ".html") res.type = "text/html; charset=utf-8";
+        else if (name.size() >= 5 && name.substr(name.size() - 5) == ".json") res.type = "application/json; charset=utf-8";
+        return res;
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    (void)col_frontend_names();   // 保证 net 前端注册器被链入
+    int port = 8088, fps = 30;
+    bool allowLan = false;
+    AppOptions opt;
+    std::string webRoot = "frontends/web", adminToken;
+    for (int i = 1; i < argc; ++i) {
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+        if (!std::strcmp(argv[i], "--port")) port = std::atoi(next());
+        else if (!std::strcmp(argv[i], "--seed")) opt.seed = std::strtoull(next(), nullptr, 10);
+        else if (!std::strcmp(argv[i], "--agents")) opt.agents = std::atoi(next());
+        else if (!std::strcmp(argv[i], "--webroot")) webRoot = next();
+        else if (!std::strcmp(argv[i], "--admin-token")) adminToken = next();
+        else if (!std::strcmp(argv[i], "--save")) opt.savePath = next();
+        else if (!std::strcmp(argv[i], "--load")) opt.loadPath = next();
+        else if (!std::strcmp(argv[i], "--fps")) fps = std::atoi(next());
+        else if (!std::strcmp(argv[i], "--allow-lan")) allowLan = true;
+        else if (!std::strcmp(argv[i], "--version")) {
+            std::printf("colony_server %s (协议 colony/2)\n", COLONY_VERSION); return 0;
+        }
+    }
+    std::signal(SIGINT, onSig);
+    std::signal(SIGTERM, onSig);
+    Server s;
+    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan)) return 1;
+    s.run();
+    s.stop();
+    return 0;
+}
