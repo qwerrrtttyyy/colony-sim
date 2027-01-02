@@ -1,4 +1,4 @@
-# 殖民地模拟 · v0.0.1.alpha.5 · Colony Sim
+# 殖民地模拟 · v0.0.1.alpha.6 · Colony Sim
 
 一个用 **C++20 + SDL2/SDL3** 编写的 2.5D 等距像素风殖民地模拟游戏。
 程序化生成地形与自然资源，支持世界存档；默认 32 人的小社群由**效用 AI + C++20 协程**驱动（可配置至 2400），
@@ -549,3 +549,15 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 实测：Lua 计算动态参数热生效、`os/io/require` 全不可见、死循环 38ms 中断、超范围回滚、服务端持续健康。新增 16 项 Lua 沙箱回归，全套 730 项 PASS / 0 FAIL。
 
 详见 `发布说明-v0.0.1.alpha.5.md`。
+
+---
+
+## v0.0.1.alpha.6 · Plugin Loader 统一底座
+
+- **统一对象**：脚本 / 内容加载器（不是功能模块插件）。`Loader` 接口 = `name` / `kind` / `caps` / `quota` / `load`，`load` 失败不得改 `out`，底座据此实现原子替换与回滚。
+- **注册方式**：编译期静态注册 + `scripts/loaders.json` 清单，不用 dlopen；官方三加载器（默认 `lua` 沙箱、`builtin` 零依赖解析、可选 `node`）收敛为首批，第三方注册后 `official=false` 明确标记。
+- **四项职责**：生命周期与发现（枚举/启停/安全卸载/mtime 热重载/失败退避）、沙箱与配额（每加载器独立 `quota`）、版本与依赖协商（ABI 双端硬校验 + `Cap` 能力位 + `order`）、可观测与 API（`/api/plugins` 全量状态、`/api/hotreload` 兼容口径、`/api/config` 的 `pluginBase`、统计累计计数）。
+- **清单**：`abi` / `active` / `script` / `enabled` / `checkMs`；ABI 不匹配拒绝整份清单，未知或禁用 active 明确拒绝；每个加载器有独立 `defaultScript`，按名重载不会串用他人脚本。
+- **兼容**：`--script` / `--script-engine` 保留为覆盖，新增 `--manifest`；`/api/hotreload` 口径不变，字段只做加法。
+
+新增 `make loadertest` 48 项回归（含第三方加载器接入示例）；全套 826 项 PASS / 0 FAIL。设计与接入规范见 `Plugin-Loader-底座设计.md`，发布说明见 `发布说明-v0.0.1.alpha.6.md`。

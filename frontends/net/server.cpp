@@ -23,6 +23,7 @@
 #include <col/Version.hpp>
 #include <col/Tuning.hpp>
 #include <col/LuaTuning.hpp>
+#include <col/Loader.hpp>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -219,7 +220,7 @@ std::string openApiJson() {
         "/api/state", "/api/stats", "/api/diagnostics", "/api/decree", "/api/log",
         "/api/agents", "/api/agents/{id}", "/api/history", "/api/snapshot",
         "/api/terrain", "/api/colonies", "/api/colonies/{id}", "/api/climate",
-        "/api/plan", "/api/names", "/api/regime", "/api/hotreload", "/api/reload",
+        "/api/plan", "/api/names", "/api/regime", "/api/hotreload", "/api/reload", "/api/plugins", "/api/plugins/reload",
         "/api/join", "/api/handshake", "/api/frame", "/api/command", "/api/admin"
     };
     std::string o = "{\"service\":\"colony-sim\",\"protocol\":\"colony/2\",";
@@ -250,11 +251,10 @@ class Server {
 public:
     bool start(int port, const AppOptions& opt, const std::string& webRoot,
                const std::string& adminToken, int fps = 30, bool allowLan = false,
-               const std::string& scriptPath = "scripts/tuning.lua", int engineMode = 0) {
+               const std::string& manifestPath = "scripts/loaders.json",
+               const std::string& scriptOverride = "", const std::string& engineOverride = "") {
         webRoot_ = webRoot;
         adminToken_ = adminToken;
-        scriptPath_ = scriptPath;
-        engineMode_ = engineMode;
         // 上限 120Hz：移动端 100fps 目标需要推帧节奏跟得上渲染节拍
         // （100Hz→10ms / 120Hz→8ms，poll 5ms 超时足以保证时钟精度）
         const int clamped = std::clamp(fps, 1, 120);
@@ -293,9 +293,39 @@ public:
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             std::perror("bind"); return false;
         }
-        // 启动时读一次脚本；失败不阻断启动（沿用内置默认参数，计数留痕）。
-        scriptStamp_ = scriptMtimeMs(scriptPath_);
-        (void)reloadScript();
+        // 统一底座：注册官方加载器 → 注入 apply 回调 → 读清单 → 首次加载。
+        // 失败不阻断启动（沿用内置默认参数，计数与错误留痕）。
+        auto& reg = loaderRegistry();
+        LoaderRegistry::registerOfficial(true);
+        reg.setApply([this](const TuningParams& p) { applyTuning(p); });
+        std::string merr;
+        if (!reg.applyManifestFile(manifestPath, merr)) {
+            std::fprintf(stderr, "loader manifest: %s\n", merr.c_str());
+        }
+        // 命令行覆盖：--script / --script-engine 仍兼容 alpha.4/5 用法
+        if (!engineOverride.empty()) {
+            std::string e;
+            if (!reg.setEnabled(engineOverride, true, e))
+                std::fprintf(stderr, "loader engine override: %s\n", e.c_str());
+            else {
+                LoaderManifest m = reg.manifest(); m.active = engineOverride;
+                const LoaderSlot* ov = reg.find(engineOverride);
+                const std::string sp = !scriptOverride.empty() ? scriptOverride
+                    : (ov && !ov->loader.defaultScript.empty() ? ov->loader.defaultScript : m.script);
+                std::string txt = "{\"abi\":1,\"active\":" + jesc(engineOverride)
+                    + ",\"script\":" + jesc(sp)
+                    + ",\"enabled\":true,\"checkMs\":" + std::to_string(m.checkMs) + "}";
+                if (!reg.applyManifest(txt, e)) std::fprintf(stderr, "loader override: %s\n", e.c_str());
+            }
+        } else if (!scriptOverride.empty()) {
+            LoaderManifest m = reg.manifest();
+            std::string e;
+            std::string txt = "{\"abi\":1,\"active\":" + jesc(m.active)
+                + ",\"script\":" + jesc(scriptOverride) + ",\"enabled\":true,\"checkMs\":"
+                + std::to_string(m.checkMs) + "}";
+            if (!reg.applyManifest(txt, e)) std::fprintf(stderr, "loader script override: %s\n", e.c_str());
+        }
+        (void)reg.reloadActive(merr, true);
         if (::listen(fd_, 64) < 0) { std::perror("listen"); return false; }
         setNonBlocking(fd_);   // accept 不阻塞：一轮可把积压连接接完
         port_ = port;
@@ -351,15 +381,9 @@ public:
                     nextFrameMs = ms + static_cast<uint64_t>(frameIntervalMs_);
             }
             if (ms - lastExpire_ >= 5000) { sessions_.expire(ms); lastExpire_ = ms; dropStaleClients(ms); }
-            // 热更新：SIGHUP 优先；否则按脚本参数给定的周期查 mtime。
-            if (g_reload) { g_reload = 0; scriptStamp_ = scriptMtimeMs(scriptPath_); (void)reloadScript(); }
-            else if (ms - lastScriptCheck_ >= static_cast<uint64_t>(app_.sim.tuning.scriptCheckMs)) {
-                lastScriptCheck_ = ms;
-                const uint64_t stamp = scriptMtimeMs(scriptPath_);
-                if (stamp && stamp != scriptStamp_ && stamp != failedStamp_) {
-                    scriptStamp_ = stamp; (void)reloadScript();
-                }
-            }
+            // 统一底座：SIGHUP 强制重载；否则由 registry 按清单周期查 mtime
+            if (g_reload) { g_reload = 0; (void)loaderRegistry().reloadActive(merr_, true); }
+            else (void)loaderRegistry().checkMtime(ms);
             flushAll();   // 续发上一轮 EAGAIN 残留的字节
         }
     }
@@ -388,51 +412,15 @@ private:
     uint64_t apiWindowMs_ = 0;
     int apiTokens_ = 240;
     uint64_t wsRejected_ = 0;       // 被协议校验拒绝的 WS 连接数（可观测性）
-    // ---------- 热更新脚本运行时 ----------
-    std::string scriptPath_, lastScriptError_;
-    // 0=lua（默认，内嵌沙箱） 1=builtin（零依赖 JS 子集解析） 2=node（外部可选，121M）
-    int engineMode_ = 0;
-    uint64_t scriptStamp_ = 0, lastScriptCheck_ = 0, failedStamp_ = 0;
-    uint64_t hotReloads_ = 0, hotReloadFails_ = 0, tuningVersion_ = 0;
-    uint64_t lastReloadMs_ = 0;
+    // ---------- 热更新：统一加载器底座 ----------
     int apiTokensPerSec_ = 240, wsOutLimit_ = 512 * 1024;
+    std::string merr_;                 // run() 里 SIGHUP 重载的错误暂存
     void applyTuning(const TuningParams& p) {
         app_.sim.tuning = p;
         app_.sim.pf.budgetPerTick = p.pathBudgetPerTick;
         app_.sim.pf.queueLimit = p.pathQueueLimit;
         apiTokensPerSec_ = p.apiTokensPerSec;
         wsOutLimit_ = p.wsOutQueueLimit;
-    }
-    // 原子替换：先解析到候选，全部校验通过才写入模拟；失败保留上一版。
-    bool reloadScript() {
-        TuningParams cand;
-        std::string err;
-        const bool ok = engineMode_ == 0 ? runLuaTuning(scriptPath_, cand, err)
-                      : engineMode_ == 1 ? loadTuningFile(scriptPath_, cand, err)
-                                         : runNodeTuning(scriptPath_, cand, err);
-        if (!ok) {
-            ++hotReloadFails_; lastScriptError_ = err;
-            // 同一版本脚本只自动重试一次：挂死脚本/坏脚本不会每个检查周期
-            // 都占用一次执行超时，拖慢模拟时钟。SIGHUP 与 /api/reload 仍可显式重试。
-            failedStamp_ = scriptStamp_;
-            return false;
-        }
-        applyTuning(cand); failedStamp_ = 0;
-        ++hotReloads_; ++tuningVersion_; lastScriptError_.clear();
-        lastReloadMs_ = wallMs();
-        return true;
-    }
-    [[nodiscard]] std::string hotReloadJson() const {
-        static const char* ENGINES[] = {"lua", "builtin", "node"};
-        std::string o = "{\"engine\":" + jesc(ENGINES[engineMode_])
-            + ",\"path\":" + jesc(scriptPath_)
-            + ",\"version\":" + std::to_string(tuningVersion_)
-            + ",\"reloads\":" + std::to_string(hotReloads_)
-            + ",\"fails\":" + std::to_string(hotReloadFails_)
-            + ",\"lastError\":" + jesc(lastScriptError_)
-            + ",\"mtimeMs\":" + std::to_string(scriptStamp_)
-            + ",\"params\":" + app_.sim.tuning.json() + "}";
-        return o;
     }
     bool apiRateOk(uint64_t ms) {
         if (ms - apiWindowMs_ >= 1000) { apiWindowMs_ = ms; apiTokens_ = apiTokensPerSec_; }
@@ -858,7 +846,8 @@ private:
                  + "},\"names\":{\"defaultStyle\":0,\"styles\":[\"中文姓名\",\"西式名+代号\"]"
                  + ",\"recordSize\":" + std::to_string(AGID_REC) + "}}";
             cfg.pop_back();   // 去掉根闭合，追加当前热更新参数
-            cfg += ",\"tuning\":" + app_.sim.tuning.json() + "}";
+            cfg += ",\"tuning\":" + app_.sim.tuning.json()
+                + ",\"pluginBase\":" + loaderRegistry().json() + "}";
             res.body = cfg; return res;
         }
         if (path == "/api/commands") {
@@ -949,9 +938,9 @@ private:
                 static_cast<unsigned long long>(s.guardRepairs),
                 static_cast<unsigned long long>(coroutineExceptions()),
                 static_cast<unsigned long long>(wsRejected_),
-                static_cast<unsigned long long>(hotReloads_),
-                static_cast<unsigned long long>(hotReloadFails_),
-                static_cast<unsigned long long>(tuningVersion_),
+                static_cast<unsigned long long>(loaderRegistry().totalReloads()),
+                static_cast<unsigned long long>(loaderRegistry().totalFails()),
+                static_cast<unsigned long long>(loaderRegistry().tuningVersion()),
                 static_cast<unsigned long long>(app_.terrainRevision()));
             res.body = b; return res;
         }
@@ -960,9 +949,9 @@ private:
             std::string o = "{\"healthy\":true,";
             kv(o, "repairs", s.guardRepairs, true);
             kv(o, "coroutineExceptions", coroutineExceptions());
-            kv(o, "hotReloads", hotReloads_);
-            kv(o, "hotReloadFails", hotReloadFails_);
-            kv(o, "tuningVersion", tuningVersion_);
+            kv(o, "hotReloads", loaderRegistry().totalReloads());
+            kv(o, "hotReloadFails", loaderRegistry().totalFails());
+            kv(o, "tuningVersion", loaderRegistry().tuningVersion());
             kv(o, "pop", s.stats.pop);
             kv(o, "cap", s.ag.cap);
             kv(o, "freeSlots", s.freeSlotCount());
@@ -1024,22 +1013,28 @@ private:
             res.body = app_.sim.planJson(); return res;
         }
         if (path == "/api/hotreload") {
-            res.body = hotReloadJson(); return res;
+            res.body = loaderRegistry().hotReloadJson(); return res;
         }
-        if (path == "/api/reload" && req.method == "POST") {
+        if (path == "/api/plugins") {
+            res.body = loaderRegistry().json(); return res;
+        }
+        // 手动重载：/api/reload 与 /api/plugins/reload 同一入口，后者可带 ?name=xxx
+        if ((path == "/api/reload" || path == "/api/plugins/reload") && req.method == "POST") {
             if (!adminToken_.empty() && req.adminToken != adminToken_) {
                 res.code = 403; res.body = "{\"ok\":false,\"error\":\"forbidden\"}"; return res;
             }
-            if (ms - lastReloadMs_ < 200) {
+            if (ms - loaderRegistry().lastReloadMs() < 200) {
                 res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
             }
-            scriptStamp_ = scriptMtimeMs(scriptPath_);
-            const bool ok = reloadScript();
-            lastReloadMs_ = ms;
+            const std::string name = qval(req.query, "name");
+            std::string e;
+            const bool ok = name.empty()
+                ? loaderRegistry().reloadActive(e, true)
+                : loaderRegistry().reload(name, e, true);
             res.code = ok ? 200 : 500;
             res.body = std::string("{\"ok\":") + (ok ? "true" : "false")
-                + ",\"error\":" + jesc(lastScriptError_)
-                + ",\"state\":" + hotReloadJson() + "}";
+                + ",\"error\":" + jesc(e)
+                + ",\"state\":" + loaderRegistry().json() + "}";
             return res;
         }
         if (path == "/api/names" && req.method == "POST") {
@@ -1373,8 +1368,8 @@ int main(int argc, char** argv) {
     bool allowLan = false;
     AppOptions opt;
     std::string webRoot = "frontends/web", adminToken;
-    std::string scriptPath = "scripts/tuning.lua";
-    int engineMode = 0;   // 默认内嵌 Lua 沙箱
+    std::string manifestPath = "scripts/loaders.json";
+    std::string scriptOverride, engineOverride;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (!std::strcmp(argv[i], "--port")) port = std::atoi(next());
@@ -1386,14 +1381,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--load")) opt.loadPath = next();
         else if (!std::strcmp(argv[i], "--fps")) fps = std::atoi(next());
         else if (!std::strcmp(argv[i], "--allow-lan")) allowLan = true;
-        else if (!std::strcmp(argv[i], "--script")) scriptPath = next();
-        else if (!std::strcmp(argv[i], "--script-engine")) {
-            const std::string e = next();
-            if (e == "lua") engineMode = 0;
-            else if (e == "builtin") engineMode = 1;
-            else if (e == "node") engineMode = 2;
-            else { std::fprintf(stderr, "unknown --script-engine: %s\n", e.c_str()); return 1; }
-        }
+        else if (!std::strcmp(argv[i], "--manifest")) manifestPath = next();
+        else if (!std::strcmp(argv[i], "--script")) scriptOverride = next();
+        else if (!std::strcmp(argv[i], "--script-engine")) engineOverride = next();
         else if (!std::strcmp(argv[i], "--version")) {
             std::printf("colony_server %s (协议 colony/2)\n", COLONY_VERSION); return 0;
         }
@@ -1405,7 +1395,8 @@ int main(int argc, char** argv) {
     // 单线程服务端不能被单个连接的关闭牵连；写路径统一按 EPIPE 处理。
     std::signal(SIGPIPE, SIG_IGN);
     Server s;
-    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan, scriptPath, engineMode)) return 1;
+    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan,
+                 manifestPath, scriptOverride, engineOverride)) return 1;
     s.run();
     s.stop();
     return 0;

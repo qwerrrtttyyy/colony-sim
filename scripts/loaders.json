@@ -1,0 +1,7 @@
+{
+  "abi": 1,
+  "active": "lua",
+  "script": "scripts/tuning.lua",
+  "enabled": true,
+  "checkMs": 1000
+}
