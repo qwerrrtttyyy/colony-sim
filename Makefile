@@ -1,4 +1,4 @@
-# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.2
+# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.3
 #
 #   make              原生 SDL2 前端（Termux 下为 server）
 #   make deltatest     帧差分算法回归
@@ -34,7 +34,7 @@ ifeq ($(TERMUX),1)
 endif
 # Termux 若未设 TMPDIR，$PREFIX/tmp 才是可用临时目录；最后兜底 /tmp
 TMPROOT := $(if $(TMPDIR),$(TMPDIR),$(if $(PREFIX),$(PREFIX)/tmp,/tmp))
-COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.2)
+COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.3)
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
 INCLUDES := -Iinclude
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf 2>/dev/null)

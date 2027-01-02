@@ -4,6 +4,8 @@
 #include <col/Sim.hpp>
 #include <cstring>
 #include <cstdio>
+#include <exception>
+#include <limits>
 #include <map>
 
 namespace col {
@@ -36,6 +38,14 @@ struct FramePool {
     static FramePool& instance() { static FramePool p; return p; }
 };
 thread_local int t_activeSlot = -1;
+size_t g_coroutineExceptions = 0;
+}
+
+// 行为协程里的异常（例如极端配置下的分配失败）不应把整个服务端/游戏带走。
+// 异常对象在这里被释放，协程视为正常结束，帧由 resumeTasks 回收。
+void Task::promise_type::unhandled_exception() noexcept {
+    try { std::rethrow_exception(std::current_exception()); }
+    catch (...) { ++g_coroutineExceptions; }
 }
 
 void* Task::promise_type::operator new(std::size_t n) {
@@ -62,6 +72,7 @@ void Task::promise_type::operator delete(void* p, std::size_t n) noexcept {
 void Task::promise_type::setSlot(int id) noexcept { t_activeSlot = id; }
 size_t coroutineFramePoolMaxSize() noexcept { return FramePool::instance().maxFrame; }
 size_t coroutineFramePoolOverflows() noexcept { return FramePool::instance().overflows; }
+size_t coroutineExceptions() noexcept { return g_coroutineExceptions; }
 
 const char* behName(Beh b) {
     switch (b) {
@@ -162,8 +173,8 @@ void AgentHash::rebuild(const Agents& ag) {
     std::fill(offsets.begin(), offsets.end(), 0);
     for (int i = 0; i < ag.cap; ++i) {
         if (!ag.alive[i]) continue;
-        const int gx = std::clamp(static_cast<int>(ag.x[i]) / CELL, 0, CW - 1);
-        const int gy = std::clamp(static_cast<int>(ag.y[i]) / CELL, 0, CH - 1);
+        const int gx = std::clamp(tileCoord(ag.x[i], WORLD_W) / CELL, 0, CW - 1);
+        const int gy = std::clamp(tileCoord(ag.y[i], WORLD_H) / CELL, 0, CH - 1);
         ++offsets[gy * CW + gx + 1];
     }
     for (int c = 0; c < CELLS; ++c) offsets[c + 1] += offsets[c];
@@ -171,15 +182,15 @@ void AgentHash::rebuild(const Agents& ag) {
     for (int c = 0; c < CELLS; ++c) cursor[c] = offsets[c];
     for (int i = 0; i < ag.cap; ++i) {
         if (!ag.alive[i]) continue;
-        const int gx = std::clamp(static_cast<int>(ag.x[i]) / CELL, 0, CW - 1);
-        const int gy = std::clamp(static_cast<int>(ag.y[i]) / CELL, 0, CH - 1);
+        const int gx = std::clamp(tileCoord(ag.x[i], WORLD_W) / CELL, 0, CW - 1);
+        const int gy = std::clamp(tileCoord(ag.y[i], WORLD_H) / CELL, 0, CH - 1);
         const int c = gy * CW + gx;
         entries[cursor[c]++] = i;
     }
 }
 int AgentHash::nearestOther(const Agents& ag, int id, float maxDist) const {
-    const int cx = std::clamp(static_cast<int>(ag.x[id]) / CELL, 0, CW - 1);
-    const int cy = std::clamp(static_cast<int>(ag.y[id]) / CELL, 0, CH - 1);
+    const int cx = std::clamp(tileCoord(ag.x[id], WORLD_W) / CELL, 0, CW - 1);
+    const int cy = std::clamp(tileCoord(ag.y[id], WORLD_H) / CELL, 0, CH - 1);
     const float md2 = maxDist * maxDist;
     const float qx = ag.x[id], qy = ag.y[id];
     int best = -1; float bd = md2;
@@ -212,6 +223,9 @@ bool PathFinder::lineWalkable(const World& w, int x0, int y0, int x1, int y1) co
     int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
     int err = dx - dy, x = x0, y = y0;
     while (true) {
+        // 布雷森汉姆 stepping 的每一步都要在界内：越界坐标会让
+        // biomeAt / passableFor 直接索引数组外内存。
+        if (!inWorld(x, y)) return false;
         // 起点豁免建筑阻挡（居民可能正站在小屋里睡醒出发）
         const bool atStart = (x == x0 && y == y0);
         if (atStart) {
@@ -272,10 +286,22 @@ void PathFinder::process(const World& w, Agents& ag) {
         if (r == 1) {
             auto& p = ag.path[id];
             p.clear();
-            const int start = tileIdx(static_cast<int>(ag.x[id]), static_cast<int>(ag.y[id]));
-            for (int t = goal; t != start && t >= 0; t = came_[t]) p.push_back(t);
-            std::reverse(p.begin(), p.end());
-            ag.pathAt[id] = 0; ag.pathState[id] = 2;
+            const int start = tileIdx(tileCoord(ag.x[id], WORLD_W), tileCoord(ag.y[id], WORLD_H));
+            // came 链必须属于本次搜索世代且有步数上限：坏链会造成越界索引或死循环。
+            bool ok = true;
+            int t = goal;
+            for (size_t steps = 0; t != start && t >= 0 && steps <= static_cast<size_t>(N); ++steps) {
+                if (t >= N || stamp_[t] != cur_) { ok = false; break; }
+                p.push_back(t);
+                t = came_[t];
+            }
+            if (ok && t != start) ok = false;      // 步数耗尽也没走到起点
+            if (!ok) {
+                p.clear(); ag.pathState[id] = 4;   // 明确失败，不留半截路径
+            } else {
+                std::reverse(p.begin(), p.end());
+                ag.pathAt[id] = 0; ag.pathState[id] = 2;
+            }
         } else if (r == 2) {
             ag.pathState[id] = 4;
         }
@@ -299,7 +325,8 @@ void PathFinder::process(const World& w, Agents& ag) {
         auto [id, goal] = queue.front();
         queue.pop_front();
         if (id >= ag.cap || !ag.alive[id] || ag.pathState[id] != 1) continue;
-        const int sx = static_cast<int>(ag.x[id]), sy = static_cast<int>(ag.y[id]);
+        if (goal < 0 || goal >= N) { ag.pathState[id] = 4; continue; }
+        const int sx = tileCoord(ag.x[id], WORLD_W), sy = tileCoord(ag.y[id], WORLD_H);
         const int gx = goal % WORLD_W, gy = goal / WORLD_W;
         const int start = tileIdx(sx, sy);
         if (!w.passableFor(gx, gy, goal)) { ag.pathState[id] = 4; continue; }
@@ -855,7 +882,7 @@ void Sim::updateNeeds(float dt) {
     for (int i = 0; i < ag.cap; ++i) {
         if (!ag.alive[i] || (animTick_ + static_cast<uint64_t>(i)) % 12 != 0) continue;
         localCrowd_[i] = static_cast<float>(localCrowd(
-            static_cast<int>(ag.x[i]), static_cast<int>(ag.y[i])));
+            tileCoord(ag.x[i], WORLD_W), tileCoord(ag.y[i], WORLD_H)));
     }
     // 恶劣天气下无屋、夜间且体弱者会失温；天气强度每日变化但此刻为常量
     const bool coldSnap = (season() == Season::Winter || weather == Weather::Snow
@@ -1031,7 +1058,7 @@ void Sim::startWalk(int id, int goalTile, bool urgent) {
 
 int Sim::findDrinkSpot(int id, int maxR, bool urgent) const {
     const int r = urgent ? maxR : std::min(maxR, visionRadius(id));
-    const int ax = static_cast<int>(ag.x[id]), ay = static_cast<int>(ag.y[id]);
+    const int ax = tileCoord(ag.x[id], WORLD_W), ay = tileCoord(ag.y[id], WORLD_H);
     const int t = world.drink.nearest(ax, ay, r);
     if (t >= 0 && inColonyRange(id, t)) return t;
     // 最近饮水点常落在据点边界外（河流延伸出活动半径）。旧实现是「取最近点再
@@ -1039,7 +1066,7 @@ int Sim::findDrinkSpot(int id, int maxR, bool urgent) const {
     // 求生状态下回退到据点内的公共水源（营地水点），普通决策仍严格受视野约束。
     if (urgent) {
         const Vec2 c = colonyCenter(id);
-        const int fallback = world.drink.nearest(static_cast<int>(c.x), static_cast<int>(c.y),
+        const int fallback = world.drink.nearest(tileCoord(c.x, WORLD_W), tileCoord(c.y, WORLD_H),
                                                  static_cast<int>(COLONY_RADIUS));
         if (fallback >= 0 && inColonyRange(id, fallback)) return fallback;
     }
@@ -1048,7 +1075,7 @@ int Sim::findDrinkSpot(int id, int maxR, bool urgent) const {
 
 int Sim::findHutSite(int id) const {
     const Vec2 cc = colonyCenter(id);
-    const int cx = static_cast<int>(cc.x), cy = static_cast<int>(cc.y);
+    const int cx = tileCoord(cc.x, WORLD_W), cy = tileCoord(cc.y, WORLD_H);
     // 稀疏布置：与已有小屋保持 >=3 格间距，避免小屋连成「墙」
     // 把营地围死、逼迫所有寻路从直线捷径退化成 A*。
     // 按 id 错开起始半径，降低同一时刻多人都选中同一块空地的概率。
@@ -1331,8 +1358,8 @@ void Sim::startBehavior(int id, Beh b) {
 
 Task Sim::behWander(int id) {
     for (int t = 0; t < 6; ++t) {
-        const int x = static_cast<int>(ag.x[id]) + rng.irange(-12, 12);
-        const int y = static_cast<int>(ag.y[id]) + rng.irange(-12, 12);
+        const int x = tileCoord(ag.x[id], WORLD_W) + rng.irange(-12, 12);
+        const int y = tileCoord(ag.y[id], WORLD_H) + rng.irange(-12, 12);
         if (world.walkable(x, y)) {
             startWalk(id, tileIdx(x, y));
             while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
@@ -1344,8 +1371,8 @@ Task Sim::behWander(int id) {
 }
 
 Task Sim::behForage(int id) {
-    const int jx = static_cast<int>(ag.x[id]) + rng.irange(-4, 4);
-    const int jy = static_cast<int>(ag.y[id]) + rng.irange(-4, 4);
+    const int jx = tileCoord(ag.x[id], WORLD_W) + rng.irange(-4, 4);
+    const int jy = tileCoord(ag.y[id], WORLD_H) + rng.irange(-4, 4);
     const int bush = nearestFor(id, Res::Berry, 18, jx, jy);
     if (bush < 0 || world.berryRipe[bush] == 0) co_return;
     startWalk(id, bush);
@@ -1393,7 +1420,7 @@ Task Sim::behSleep(int id, bool inHut) {
 Task Sim::behSocialize(int id) {
     const int other = hash.nearestOther(ag, id, 10.f);
     if (other < 0) co_return;
-    startWalk(id, tileIdx(static_cast<int>(ag.x[other]), static_cast<int>(ag.y[other])));
+    startWalk(id, tileIdx(tileCoord(ag.x[other], WORLD_W), tileCoord(ag.y[other], WORLD_H)));
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
     co_yield 60;   // 聊天 2s
@@ -1660,7 +1687,7 @@ Task Sim::behDiscuss(int id) {
     if (councilCd_ > 0.f || decree.type != Decree::None) co_return;
     const int other = hash.nearestOther(ag, id, 9.f);
     if (other < 0) co_return;
-    startWalk(id, tileIdx(static_cast<int>(ag.x[other]), static_cast<int>(ag.y[other])));
+    startWalk(id, tileIdx(tileCoord(ag.x[other], WORLD_W), tileCoord(ag.y[other], WORLD_H)));
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
     co_yield 75;   // 商量 2.5s（协程挂起，不占每帧轮询）
@@ -1767,7 +1794,7 @@ Task Sim::behMate(int id) {
     if (partner < 0 || hutTile < 0) co_return;
     // 走向伴侣当前所在格（与 behSocialize 同构）：有房仍是硬门槛，
     // 但不强求双亲都待在屋里，避免 3 秒孕育后伴侣走远导致全员空转。
-    startWalk(id, tileIdx(static_cast<int>(ag.x[partner]), static_cast<int>(ag.y[partner])));
+    startWalk(id, tileIdx(tileCoord(ag.x[partner], WORLD_W), tileCoord(ag.y[partner], WORLD_H)));
     while (ag.pathState[id] == 1 || ag.pathState[id] == 2) co_yield 1;
     if (ag.pathState[id] != 3) co_return;
     co_yield MATE_TICKS;   // 3s 孕育
@@ -1776,7 +1803,7 @@ Task Sim::behMate(int id) {
     if (ag.birthCd[id] > 0.f || ag.birthCd[partner] > 0.f) co_return;
 
     const int cid = colonyOf(id);
-    const int hx = static_cast<int>(ag.x[id]), hy = static_cast<int>(ag.y[id]);
+    const int hx = tileCoord(ag.x[id], WORLD_W), hy = tileCoord(ag.y[id], WORLD_H);
     // 承载量以「拥挤 → 幸福/疫病/生育意愿」的软反馈表达：极端超载压低而非禁止生育，
     // 否则默认人口远超基础承载时 births 恒为 0，人口只减不增。
     // 硬门槛仍是住房、存粮、双方冷却、局部密度与人口上限。
@@ -2322,9 +2349,17 @@ void Sim::guardState() {
         fix(ag.socialCd[i], 0.f, 1e8f, 0.f);
         fix(ag.birthCd[i], 0.f, 1e8f, 0.f);
         fix(ag.waitT[i], 0.f, 1e8f, 0.f);
+        fix(ag.evalT[i], 0.f, 1e8f, 0.f);
         if (ag.beh[i] >= static_cast<uint8_t>(Beh::COUNT)) {
             ag.beh[i] = static_cast<uint8_t>(Beh::Idle); ++guardRepairs;
         }
+        // 索引/状态机类字段：正常演化恒合法，只在坏档或状态错乱时兜底，
+        // 避免 target / hut 被当作 tile 索引、pathState 落到未定义分支。
+        constexpr int NTILES = WORLD_W * WORLD_H;
+        if (ag.target[i] < -1 || ag.target[i] >= NTILES) { ag.target[i] = -1; ++guardRepairs; }
+        if (ag.hut[i] < -1 || ag.hut[i] >= NTILES) { ag.hut[i] = -1; ++guardRepairs; }
+        if (ag.pathState[i] > 4) { ag.pathState[i] = 0; ++guardRepairs; }
+        if (ag.pathAt[i] > ag.path[i].size()) { ag.pathAt[i] = 0; ++guardRepairs; }
     }
     for (auto& c : world.colonies)
         for (int* p : {&c.stock.food, &c.stock.wood, &c.stock.stone})
@@ -2421,8 +2456,10 @@ void Sim::tick() {
     }
 
     decreeTarget_ = static_cast<uint8_t>(decreeBehavior(decree.type));
-    hash.rebuild(ag);
+    // 守卫必须在空间哈希之前：坏坐标一旦先进入 rebuild 的桶计数，
+    // float→int 转换本身就是 UB，钳制也就来不及了。
     guardState();          // 先兜住历史/存档带入的异常值
+    hash.rebuild(ag);
     updateNeeds(dt);
     pf.process(world, ag);
     moveAgents(dt);
@@ -2660,6 +2697,9 @@ bool Sim::load(const char* path) {
         get(r.v, sizeof(r.v));
         get(&r.speed, 4); get(&r.look, 2); get(&r.hut, 2); get(&r.alive, 1);
         for (float v : r.v) if (!std::isfinite(v)) return false;
+        // speed 不在 r.v 里但会参与每 tick 位移：CRC 合法但内容损坏的档
+        // 也不能把 NaN/Inf 带进模拟（与 guardState 同口径）。
+        if (!std::isfinite(r.speed) || r.speed < 0.f || r.speed > 1e4f) return false;
         if (r.v[0] < 0 || r.v[1] < 0 || r.v[0] > WORLD_W || r.v[1] > WORLD_H) return false;
         if (r.v[2] < 0 || r.v[2] > AGE_SPAN + 10.f * DAY_LEN) return false;   // age
         if (r.hut != 0xFFFFu && r.hut >= WORLD_W * WORLD_H) return false;
@@ -2897,6 +2937,7 @@ bool Sim::load(const char* path) {
     hutCount = 0;
     for (uint8_t bb : world.building) if (bb == static_cast<uint8_t>(Building::Hut)) ++hutCount;
     pf.clear();
+    guardState();       // 提交后先规整，再建空间哈希（与 tick 顺序一致）
     hash.rebuild(ag);
     stats = Stats{};
     stats.pop = 0;

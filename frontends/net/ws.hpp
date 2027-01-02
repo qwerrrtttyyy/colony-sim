@@ -116,47 +116,64 @@ struct Message {
     std::string payload;
 };
 
+// RFC 6455 §5.4：控制帧 payload 上限 125 字节，且不得分片。
+inline constexpr uint64_t MAX_CONTROL_PAYLOAD = 125;
+inline constexpr uint64_t MAX_FRAME_PAYLOAD = 16ull * 1024 * 1024;
+
 // 从读缓冲中尽量解析出完整消息；返回 0 表示数据不足，-1 表示协议错误（应关闭）
-// consumed 返回本次消耗的字节数
-inline int parse(std::string& buf, Message& out, size_t& consumed) {
+// consumed 返回本次消耗的字节数。
+// offset / eraseConsumed 供服务端批量消费：一次 recv 里连续解多帧时只在末尾
+// 统一 erase 一次，避免每帧 erase(0,n) 把读缓冲退化成 O(n²) 拷贝。
+inline int parse(std::string& buf, Message& out, size_t& consumed,
+                 size_t offset = 0, bool eraseConsumed = true) {
     consumed = 0;
-    if (buf.size() < 2) return 0;
-    const uint8_t b0 = static_cast<uint8_t>(buf[0]);
-    const uint8_t b1 = static_cast<uint8_t>(buf[1]);
+    if (offset > buf.size()) return -1;
+    const size_t avail = buf.size() - offset;
+    if (avail < 2) return 0;
+    const uint8_t* d = reinterpret_cast<const uint8_t*>(buf.data() + offset);
+    const uint8_t b0 = d[0];
+    const uint8_t b1 = d[1];
     const bool fin = (b0 & 0x80) != 0;
     const uint8_t op = b0 & 0x0F;
-    if (op >= 8 && !fin) return -1;   // RFC 6455 §5.4：控制帧不得分片
+    const bool isControl = (op & 0x08) != 0;
+    // 拒绝保留 opcode：旧实现把 3~7 / 11~15 透传给上层，等于接受未定义帧
+    switch (op) {
+        case Continuation: case Text: case Binary:
+        case Close: case Ping: case Pong: break;
+        default: return -1;
+    }
+    if (isControl && !fin) return -1;   // RFC 6455 §5.4：控制帧不得分片
+    // 控制帧 payload 上限 125，因此 126/127 扩展长度编码本身即非法，
+    // 不必等把后续长度字节收齐再判，避免攻击者用半截帧占住读缓冲。
+    if (isControl && (b1 & 0x7F) >= 126) return -1;
     const bool masked = (b1 & 0x80) != 0;   // RFC: 客户端→服务端必须 masked
     uint64_t len = b1 & 0x7F;
     size_t off = 2;
     if (len == 126) {
-        if (buf.size() < off + 2) return 0;
-        len = (static_cast<uint64_t>(static_cast<uint8_t>(buf[off])) << 8)
-            | static_cast<uint8_t>(buf[off + 1]);
+        if (avail < off + 2) return 0;
+        len = (static_cast<uint64_t>(d[off]) << 8) | d[off + 1];
         off += 2;
     } else if (len == 127) {
-        if (buf.size() < off + 8) return 0;
+        if (avail < off + 8) return 0;
         len = 0;
-        for (int i = 0; i < 8; ++i) len = (len << 8) | static_cast<uint8_t>(buf[off + i]);
+        for (int i = 0; i < 8; ++i) len = (len << 8) | d[off + i];
         off += 8;
         if (len & (1ull << 63)) return -1;   // 最高位必须为 0
     }
+    if (isControl && len > MAX_CONTROL_PAYLOAD) return -1;  // 防止 ping→pong 放大攻击
     const size_t maskOff = off;
     if (masked) off += 4;
-    if (len > 16ull * 1024 * 1024) return -1;  // 拒绝超大帧
+    if (len > MAX_FRAME_PAYLOAD) return -1;  // 拒绝超大帧
     const size_t total = off + static_cast<size_t>(len);
-    if (buf.size() < total) return 0;
-    out.payload.assign(buf.data() + off, static_cast<size_t>(len));
-    if (masked) {
-        const uint8_t* mk = reinterpret_cast<const uint8_t*>(buf.data() + maskOff);
-        for (size_t i = 0; i < out.payload.size(); ++i)
-            out.payload[i] = static_cast<char>(static_cast<uint8_t>(out.payload[i]) ^ mk[i & 3]);
-    } else if (op != Close && op != Ping && op != Pong) {
-        return -1;  // 数据帧未 masked 一律拒绝；控制帧放宽（无 payload 风险）
-    }
+    if (avail < total) return 0;
+    if (!masked) return -1;   // 所有客户端帧（含控制帧）都必须 mask
+    out.payload.assign(reinterpret_cast<const char*>(d + off), static_cast<size_t>(len));
+    const uint8_t* mk = d + maskOff;
+    for (size_t i = 0; i < out.payload.size(); ++i)
+        out.payload[i] = static_cast<char>(static_cast<uint8_t>(out.payload[i]) ^ mk[i & 3]);
     out.opcode = op;
     out.fin = fin;
-    buf.erase(0, total);
+    if (eraseConsumed) buf.erase(0, offset + total);
     consumed = total;
     return 1;
 }

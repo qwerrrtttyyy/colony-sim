@@ -1,4 +1,4 @@
-# 殖民地模拟 · v0.0.1.alpha.2 · Colony Sim
+# 殖民地模拟 · v0.0.1.alpha.3 · Colony Sim
 
 一个用 **C++20 + SDL2/SDL3** 编写的 2.5D 等距像素风殖民地模拟游戏。
 程序化生成地形与自然资源，支持世界存档；默认 32 人的小社群由**效用 AI + C++20 协程**驱动（可配置至 2400），
@@ -25,6 +25,7 @@
 - **时间天数与统计图**：日历卡显示第几天 / 时刻 / 昼夜阶段 / 累计天数与进度条；核心侧 180 点环形历史采样，`G` / `F2` 打开人口、库存、幸福、行为分布四格统计图抽屉。
 - **统一动画调度**：单一 rAF 节拍 + 帧预算 + 精灵帧间插值 + 全局相位，静止时不空转重绘；`animation.js` 与核心 `animPhase` 同源。
 - **数值守卫与容量防护**：每 tick 自检 NaN / 越界 / 非法枚举并计数（正常恒 0），HTTP 请求体与 WS 消息有硬上限，只读 API 令牌桶限流。
+- **稳定性加固（alpha.3）**：SIGPIPE 免疫、响应循环发送、慢连接与连接风暴有预算、WS 协议边界严格化、协程异常不再终止进程、坐标取整与寻路链校验；`/api/stats` 新增 `wsRejected` / `coroutineExceptions` 观测。
 - **据点政体与计划**：默认**世袭首领制**（首领去世由直系成年子女继位，无子嗣则推定继承），可切换**据点选举制**（加权投票、周期改选、票型入纪要）；首领每 3 天**任命一名执事**（执事带头推行当前计划），由「被任命」行为完成仪式；首领提出有明确指标、目标、进度与任期的**据点计划**（由「计划」行为立项，而非后台直接生成），HUD 卡片、`gov` 帧通道与 `/api/plan` 全程可查；短期议事决议优先于长期计划，不叠乘。
 - **个体名称生成器**：中文姓名（姓+单/双字名）与西式名+代号两种风格，纯哈希派生、不消费随机流；名称与双亲由 AGID 存档段持久化，检视卡与 `/api/names` 可直接看到名册；`POST /api/names` 切换风格。
 - **开放 API**：`/api/openapi.json` 自描述清单，另有 `version` / `config` / `commands` / `state` / `stats` / `diagnostics` / `decree` / `log` / `history` / `agents` / `agents/{id}` / `snapshot` / `plan` / `names` 只读端点，以及 `POST /api/regime`。
@@ -508,3 +509,15 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 
 全套回归 `test` 288 / `wstest` 25 / `deltatest` 26 / `webcheck` 39 / `locale2e` 14 / `e2e` 145 / `wse2e` 50 / `uie2e` 79 全过；三组确定性指纹按新机制逐位重标，`fpsprobe` 100Hz 与 `perfbench` 余量不变。
 详见 `功能扩展-承载量死因与生育.md`。
+
+---
+
+## v0.0.1.alpha.3 · 稳定性加固
+
+- **服务层**：忽略 SIGPIPE；HTTP 头/正文循环发送（`MSG_NOSIGNAL`）；监听 fd 非阻塞 + 每轮限量接入 8 个；慢连接收包预算 120ms×16 收紧为 25ms×8；`Content-Length` 只在头部区域大小写不敏感解析；超大请求体排空后回 413（不再 RST）；静态文件 8 MiB 上限；所有 `/api/*` 统一进令牌桶。
+- **协议层**：拒绝保留 opcode、未 mask 帧、控制帧扩展长度与超 125 字节控制帧、64 位长度最高位置位；`parse` 支持 `offset`/`eraseConsumed`，读缓冲一次 recv 批量解帧、末尾统一擦除（消除 O(n²) 拷贝）；显式 `fragActive` 分片状态机拒绝孤儿续帧与嵌套分片。
+- **核心层**：`double→float` 越界转换改由 `jsonFloat` 前置拦截（非法值返回 NaN 交给 `validateCommand` 拒绝）；协程 `unhandled_exception` 不再 terminate，吞掉并计数；`guardState()` 移到空间哈希之前并扩到 `evalT`/`target`/`hut`/`pathState`/`pathAt`；32 处坐标取整统一走 `tileCoord()`；寻路加界内检查、目标范围校验与 `came` 链世代戳/步数上限；坏档 `speed` 拒绝载入。
+- **可观测**：`/api/stats` 与 `/api/diagnostics` 新增 `wsRejected`、`coroutineExceptions`（正常恒 0）。
+
+全套回归 650 项 PASS / 0 FAIL（含新增 8 项 WS 协议边界用例）；ASan/UBSan 下 402 项 PASS，无内存错误与未定义行为；同种子长程指纹、帧差分 120 帧零漂移、存档往返一致性均保持通过。
+详见 `发布说明-v0.0.1.alpha.3.md`。

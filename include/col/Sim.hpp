@@ -83,7 +83,9 @@ struct Task {
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend() noexcept { return {}; }
         void return_void() noexcept {}
-        void unhandled_exception() noexcept { std::terminate(); }
+        // 协程内异常不再 terminate 整个进程：吞掉并计数，
+        // 协程进入 final suspend 后由 resumeTasks 正常回收（见 Sim.cpp）。
+        void unhandled_exception() noexcept;
         std::suspend_always yield_value(int ticks) noexcept { wait = ticks; return {}; }
         // 行为协程帧池：同一 agent 同时至多一个 Task，按 id 复用定长槽，
         // 消除每次行为切换的 operator new/delete（热路径上每秒上千次）。
@@ -112,6 +114,7 @@ struct Task {
 // 帧池观测（回归用）：最大协程帧尺寸 / 回退到堆的次数
 [[nodiscard]] size_t coroutineFramePoolMaxSize() noexcept;
 [[nodiscard]] size_t coroutineFramePoolOverflows() noexcept;
+[[nodiscard]] size_t coroutineExceptions() noexcept;   // 被安全吞掉的协程异常数（正常恒 0）
 
 // ---------- SoA 代理存储 ----------
 struct Agents {
@@ -363,8 +366,8 @@ public:
     }
     [[nodiscard]] int nearestFor(int id, Res type, int maxRing,
                                  int fromX = -1, int fromY = -1) const {
-        const int ax = fromX >= 0 ? fromX : static_cast<int>(ag.x[id]);
-        const int ay = fromY >= 0 ? fromY : static_cast<int>(ag.y[id]);
+        const int ax = fromX >= 0 ? fromX : tileCoord(ag.x[id], WORLD_W);
+        const int ay = fromY >= 0 ? fromY : tileCoord(ag.y[id], WORLD_H);
         // 个体视野是 tile 级硬上限：居民只知道附近资源，不再对整块据点半径全知。
         const int t = world.grid.nearest(ax, ay, type, maxRing, visionRadius(id));
         return (t >= 0 && inColonyRange(id, t)) ? t : -1;

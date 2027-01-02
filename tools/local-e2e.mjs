@@ -25,7 +25,7 @@ try {
     await sleep(100);
   }
   check('本地模式后端启动', health && health.ok === true);
-  check('版本为 0.0.1.alpha.2', health.version === '0.0.1.alpha.2' && health.fps === 15);
+  check('版本为 0.0.1.alpha.3', health.version === '0.0.1.alpha.3' && health.fps === 15);
 
   ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
   const msgs = [];

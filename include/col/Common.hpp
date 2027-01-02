@@ -256,6 +256,13 @@ concept IndexVisitor = std::invocable<F&, Args...>;
     return t * t * (3 - 2 * t);
 }
 
+// 坐标取整：float→int 对 NaN/Inf/越界值是未定义行为（UBSan float-cast-overflow）。
+// 所有由代理坐标推导 tile 的热路径统一走这里，先钳进世界域再转换。
+[[nodiscard]] inline int tileCoord(float v, int hi) noexcept {
+    if (!std::isfinite(v)) return 0;
+    return static_cast<int>(clampf(v, 0.f, static_cast<float>(hi - 1)));
+}
+
 // 中文行为名 / 生物群系名（HUD 用）
 const char* biomeName(Biome b);
 const char* biomeNameEn(Biome b);

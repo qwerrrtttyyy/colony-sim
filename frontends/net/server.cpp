@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,17 @@ uint64_t jsonUint(const std::string& s, const char* key) {
     const double v = jsonNum(s, key, 0);
     if (!std::isfinite(v) || v < 0.0 || v > 1.8e19) return 0;
     return static_cast<uint64_t>(v);
+}
+// double → float 越界转换属未定义行为（UBSan: float-cast-overflow）。
+// 客户端可任意构造 1e300，必须在转换前挡住，而不是依赖下游 isfinite 兜底。
+float jsonFloat(const std::string& s, const char* key, float def = 0.f) {
+    if (s.find(std::string("\"") + key + "\"") == std::string::npos) return def;  // 字段缺失
+    const double v = jsonNum(s, key, static_cast<double>(def));
+    // 非法值返回 NaN（float 合法值，转换无 UB），由 validateCommand 统一拒绝；
+    // 不能回落成 def，否则 1e30 会被静默当成 0 变成合法命令。
+    if (!std::isfinite(v) || v < -1e6 || v > 1e6)
+        return std::numeric_limits<float>::quiet_NaN();
+    return static_cast<float>(v);
 }
 // 路径/查询串的整数：strtol 有定义行为，越界统一当无效 id
 int pathInt(const char* p) {
@@ -221,6 +233,7 @@ struct Client {
     std::string inBuf;              // 未完成解析的字节
     std::string fragBuf;            // 分片消息累积
     uint8_t fragOp = 0;
+    bool fragActive = false;        // 是否存在未完成的分片消息
     std::string outBuf;             // 未完成发送的 WS 帧字节（保持帧边界完整）
     size_t outOff = 0;              // 已发送偏移，避免每次 erase(0,n) 的 O(n²) 拷贝
     uint64_t lastResyncMs = 0;
@@ -271,6 +284,7 @@ public:
             std::perror("bind"); return false;
         }
         if (::listen(fd_, 64) < 0) { std::perror("listen"); return false; }
+        setNonBlocking(fd_);   // accept 不阻塞：一轮可把积压连接接完
         port_ = port;
         return true;
     }
@@ -298,7 +312,7 @@ public:
             for (const auto& c : clients_) pfds.push_back(pollfd{c.fd, POLLIN, 0});
             ::poll(pfds.data(), pfds.size(), waitMs);
 
-            if (pfds[0].revents & POLLIN) acceptOnce();
+            if (pfds[0].revents & POLLIN) acceptAll();
             for (size_t i = 1; i < pfds.size(); ++i)
                 if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
                     if (pfds[i].revents & POLLIN) readClient(pfds[i].fd);
@@ -347,6 +361,7 @@ private:
     // 只读 API 的轻量令牌桶：防止刷接口拖慢模拟时钟，阈值远高于正常前端用量
     uint64_t apiWindowMs_ = 0;
     int apiTokens_ = 240;
+    uint64_t wsRejected_ = 0;       // 被协议校验拒绝的 WS 连接数（可观测性）
     bool apiRateOk(uint64_t ms) {
         if (ms - apiWindowMs_ >= 1000) { apiWindowMs_ = ms; apiTokens_ = 240; }
         if (apiTokens_ <= 0) return false;
@@ -369,16 +384,22 @@ private:
     }
 
     // ---------- 连接建立 ----------
-    void acceptOnce() {
-        const int c = ::accept(fd_, nullptr, nullptr);
-        if (c < 0) return;
-        timeval tv{0, 120000};  // 120ms 收包上限，避免拖慢模拟循环
+    void acceptAll() {
+        // 每轮限量接入：连接风暴时分摊到后续 poll 周期，模拟时钟不被 accept 饿死。
+        for (int k = 0; k < 8 && g_running; ++k) {
+            const int c = ::accept(fd_, nullptr, nullptr);
+            if (c < 0) return;   // EAGAIN / EWOULDBLOCK：本轮已无待接连接
+            handleAccepted(c);
+        }
+    }
+    void handleAccepted(int c) {
+        timeval tv{0, 25000};  // 25ms 单次收包上限：慢连接不再独占 120ms×16
         ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         std::string raw;
         char buf[8192];
         size_t headerEnd = std::string::npos;
         size_t needBody = 0;
-        for (int tries = 0; tries < 16; ++tries) {
+        for (int tries = 0; tries < 8; ++tries) {
             const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
             if (n <= 0) break;
             raw.append(buf, static_cast<size_t>(n));
@@ -390,17 +411,31 @@ private:
                 headerEnd = raw.find("\r\n\r\n");
                 if (headerEnd != std::string::npos) {
                     headerEnd += 4;
-                    const size_t cl = raw.find("Content-Length:");
-                    if (cl == std::string::npos) {
-                        const size_t cl2 = raw.find("content-length:");
-                        if (cl2 != std::string::npos) needBody = std::strtoul(raw.c_str() + cl2 + 15, nullptr, 10);
-                    } else needBody = std::strtoul(raw.c_str() + cl + 15, nullptr, 10);
+                    // 只在头部区域查、且字段名大小写不敏感：旧实现会漏掉
+                    // "Content-length" 之类写法导致 POST body 被截断，还可能被
+                    // body 内文本里的 "content-length:" 骗到。
+                    const std::string low = colony_ws::lowerAscii(raw.substr(0, headerEnd));
+                    const size_t cl = low.find("content-length:");
+                    if (cl != std::string::npos)
+                        needBody = std::strtoul(raw.c_str() + cl + 15, nullptr, 10);
                 }
             }
+            if (needBody > MAX_HTTP_BODY) break;   // 尽早交给 413，不必再等收包
             if (headerEnd != std::string::npos && raw.size() >= headerEnd + needBody) break;
         }
         if (headerEnd == std::string::npos) { ::close(c); return; }
         if (needBody > MAX_HTTP_BODY) {
+            // 排空已声明的请求体再回 413：直接 close 时接收缓冲仍有未读字节，
+            // 内核会发 RST，客户端看到 write ECONNRESET 而非干净的 413。
+            // 丢弃式读取不进 raw，内存不随 body 增长；带次数上限防慢速拖死。
+            size_t left = needBody - (raw.size() > headerEnd ? raw.size() - headerEnd : 0);
+            char sink[8192];
+            for (int k = 0; k < 256 && left > 0; ++k) {
+                const size_t want = left < sizeof(sink) ? left : sizeof(sink);
+                const ssize_t n = ::recv(c, sink, want, 0);
+                if (n <= 0) break;
+                left -= static_cast<size_t>(n);
+            }
             Response big; big.code = 413; big.body = "{\"error\":\"body too large\"}";
             sendResponse(c, big); ::close(c); return;
         }
@@ -491,8 +526,10 @@ private:
         h += "Access-Control-Allow-Headers: Content-Type, X-Admin-Token\r\n";
         h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
         h += "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
-        ::send(c, h.data(), h.size(), 0);
-        if (!r.body.empty()) ::send(c, r.body.data(), r.body.size(), 0);
+        // 单次 send 不保证写完：大响应（/api/snapshot、/api/agents、静态 js）
+        // 被截断会让前端偶发 JSON 解析失败。走循环发送 + MSG_NOSIGNAL。
+        sendAll(c, h);
+        if (!r.body.empty()) sendAll(c, r.body);
     }
 
     // ---------- WebSocket 读 ----------
@@ -515,17 +552,21 @@ private:
                 return;
             }
             c->inBuf.append(buf, static_cast<size_t>(n));
-            if (c->inBuf.size() > MAX_WS_MESSAGE * 2) { closeClient(fd); return; }
-            colony_ws::Message m;
-            size_t used = 0;
-            int rc;
-            while ((rc = colony_ws::parse(c->inBuf, m, used)) == 1) {
-                (void)used;
-                if (!onWsMessage(c, m)) { closeClient(fd); return; }
+            if (c->inBuf.size() > MAX_WS_MESSAGE * 2) { ++wsRejected_; closeClient(fd); return; }
+            size_t off = 0;
+            int rc = 0;
+            while (true) {
+                colony_ws::Message m;
+                size_t used = 0;
+                rc = colony_ws::parse(c->inBuf, m, used, off, false);
+                if (rc != 1) break;
+                off += used;
+                if (!onWsMessage(c, m)) { ++wsRejected_; closeClient(fd); return; }
                 c = findClient(fd);            // 回调可能已关闭连接
                 if (!c) return;
             }
-            if (rc < 0) { closeClient(fd); return; }
+            if (off) c->inBuf.erase(0, off);   // 一次 recv 只擦一次
+            if (rc < 0) { ++wsRejected_; closeClient(fd); return; }
         }
     }
 
@@ -542,18 +583,26 @@ private:
                 break;
             default: return true;
         }
-        // 分片累积
+        // 分片状态机：控制帧允许夹在分片中（RFC 6455 §5.4），但不改分片状态。
+        // 拒绝「无起始帧的 continuation」与「分片未结束又开新数据帧」，
+        // 否则残留 fragBuf 会与下一条消息串接，或制造无界的消息拼接。
+        if (m.opcode == colony_ws::Continuation && !c->fragActive) return false;
+        if (m.opcode != colony_ws::Continuation && c->fragActive) return false;
         if (!m.fin) {
-            if (m.opcode != colony_ws::Continuation) { c->fragOp = m.opcode; c->fragBuf.clear(); }
+            if (m.opcode != colony_ws::Continuation) {
+                c->fragOp = m.opcode; c->fragBuf.clear(); c->fragActive = true;
+            }
             c->fragBuf += m.payload;
             if (c->fragBuf.size() > MAX_WS_MESSAGE) return false;
             return true;
         }
         std::string payload = m.payload;
         if (m.opcode == colony_ws::Continuation) {
+            const uint8_t fragOp = c->fragOp;
             payload = c->fragBuf + payload;
             c->fragBuf.clear();
-            if (c->fragOp != colony_ws::Text) return true;
+            c->fragOp = 0; c->fragActive = false;   // 结束即复位，避免状态残留
+            if (fragOp != colony_ws::Text) return true;
         }
         if (payload.size() > MAX_WS_MESSAGE) return false;
         handleWsCommand(c, payload);
@@ -617,8 +666,8 @@ private:
         if (!s->rateOk(ms)) { wsSend(c, "{\"type\":\"error\",\"code\":\"rate_limit\"}"); return; }
         Command cmd;
         cmd.type = static_cast<Cmd>(jsonInt(payload, "type", 0));
-        cmd.a = static_cast<float>(jsonNum(payload, "a", 0));
-        cmd.b = static_cast<float>(jsonNum(payload, "b", 0));
+        cmd.a = jsonFloat(payload, "a");
+        cmd.b = jsonFloat(payload, "b");
         cmd.i = jsonInt(payload, "i", 0);
         cmd.j = jsonInt(payload, "j", 0);
         cmd.k = jsonInt(payload, "k", 0);
@@ -686,7 +735,7 @@ private:
         const std::string& path = req.path;
 
         // ---------- 开放 API（只读查询面） ----------
-        if (path.rfind("/api/", 0) == 0 && req.method != "POST" && !apiRateOk(ms)) {
+        if (path.rfind("/api/", 0) == 0 && !apiRateOk(ms)) {
             res.code = 429; res.body = "{\"error\":\"api rate limit\"}"; return res;
         }
         if (path == "/api/openapi.json") {
@@ -809,7 +858,7 @@ private:
                 "\"pathQueue\":%zu,\"expansions\":%lld,\"fps\":%d,"
                 "\"sessions\":%zu,\"wsClients\":%zu,\"uptimeMs\":%llu,"
                 "\"historySamples\":%zu,\"historyCapacity\":%d,\"repairs\":%llu,"
-                "\"terrainRevision\":%llu}",
+                "\"coroutineExceptions\":%llu,\"wsRejected\":%llu,\"terrainRevision\":%llu}",
                 static_cast<unsigned long long>(app_.tickCount()),
                 static_cast<unsigned long long>(seq_), s.stats.tickMs, s.stats.evals,
                 s.pf.queue.size(), static_cast<long long>(s.pf.expansions),
@@ -817,6 +866,8 @@ private:
                 static_cast<unsigned long long>(ms - startMs_),
                 s.history.size(), HISTORY_CAPACITY,
                 static_cast<unsigned long long>(s.guardRepairs),
+                static_cast<unsigned long long>(coroutineExceptions()),
+                static_cast<unsigned long long>(wsRejected_),
                 static_cast<unsigned long long>(app_.terrainRevision()));
             res.body = b; return res;
         }
@@ -824,6 +875,7 @@ private:
             const Sim& s = app_.sim;
             std::string o = "{\"healthy\":true,";
             kv(o, "repairs", s.guardRepairs, true);
+            kv(o, "coroutineExceptions", coroutineExceptions());
             kv(o, "pop", s.stats.pop);
             kv(o, "cap", s.ag.cap);
             kv(o, "freeSlots", s.freeSlotCount());
@@ -1132,8 +1184,8 @@ private:
             if (!s->rateOk(ms)) { res.code = 429; res.body = "{\"ok\":false,\"error\":\"rate limit\"}"; return res; }
             Command c;
             c.type = static_cast<Cmd>(jsonInt(req.body, "type", 0));
-            c.a = static_cast<float>(jsonNum(req.body, "a", 0));
-            c.b = static_cast<float>(jsonNum(req.body, "b", 0));
+            c.a = jsonFloat(req.body, "a");
+            c.b = jsonFloat(req.body, "b");
             c.i = jsonInt(req.body, "i", 0);
             c.j = jsonInt(req.body, "j", 0);
             c.k = jsonInt(req.body, "k", 0);
@@ -1189,6 +1241,12 @@ private:
         std::fseek(f, 0, SEEK_END);
         const long n = std::ftell(f);
         std::fseek(f, 0, SEEK_SET);
+        // 误把 --webroot 指到大目录时，单个巨型文件不应把服务内存打满
+        constexpr size_t MAX_STATIC_FILE = 8ull * 1024 * 1024;
+        if (n < 0 || static_cast<size_t>(n) > MAX_STATIC_FILE) {
+            std::fclose(f);
+            res.code = 413; res.body = "{\"error\":\"static file too large\"}"; return res;
+        }
         res.body.resize(n > 0 ? static_cast<size_t>(n) : 0);
         if (!res.body.empty() && std::fread(res.body.data(), 1, res.body.size(), f) != res.body.size())
             res.body.clear();
@@ -1226,6 +1284,9 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
+    // 客户端提前断开时，阻塞 socket 上的 send 会触发 SIGPIPE，默认动作直接结束进程。
+    // 单线程服务端不能被单个连接的关闭牵连；写路径统一按 EPIPE 处理。
+    std::signal(SIGPIPE, SIG_IGN);
     Server s;
     if (!s.start(port, opt, webRoot, adminToken, fps, allowLan)) return 1;
     s.run();
