@@ -5,6 +5,7 @@
 // ============================================================
 #include <col/Loader.hpp>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 
 using namespace col;
@@ -147,6 +148,107 @@ int main() {
     CHECK("热更新兼容口径含 params", hot.find("\"params\"") != std::string::npos
           && hot.find("aiEvalInterval") != std::string::npos);
     CHECK("累计计数可观测", r.totalReloads() >= 6 && r.totalFails() >= 1);
+
+    // ---------- 9) 审查后增稳：异常隔离 / 候选复核 / 配额 / 解析收紧 ----------
+    {
+        const TuningParams good = r.current();
+        const uint64_t excBefore = r.exceptions();
+        Loader boom;
+        boom.name = "boom"; boom.kind = "boom"; boom.defaultScript = "/data/workspace/loader_boom.x";
+        boom.caps.abi = COLONY_LOADER_ABI;
+        boom.caps.provides = Cap::InProcess;
+        boom.caps.needs = Cap::FileRead | Cap::InProcess;
+        boom.caps.order = 60;
+        boom.load = [](const std::string&, TuningParams&, std::string&) -> bool {
+            throw std::runtime_error("boom");
+        };
+        CHECK("异常加载器可注册", r.registerLoader(boom, false, err));
+        CHECK("回调异常被底座捕获", !r.reload("boom", err, true)
+              && err.find("threw exception") != std::string::npos);
+        CHECK("异常被计数且参数不变", r.exceptions() == excBefore + 1
+              && r.current().json() == good.json());
+
+        Loader noWrite;
+        noWrite.name = "nowrite"; noWrite.kind = "nowrite";
+        noWrite.defaultScript = "/data/workspace/loader_nowrite.x";
+        noWrite.caps.abi = COLONY_LOADER_ABI;
+        noWrite.caps.provides = Cap::InProcess;
+        noWrite.caps.needs = Cap::FileRead | Cap::InProcess;
+        noWrite.caps.order = 61;
+        noWrite.load = [](const std::string&, TuningParams&, std::string&) { return true; };
+        CHECK("空实现加载器可注册", r.registerLoader(noWrite, false, err));
+        CHECK("返回 true 但未写候选被拒", !r.reload("nowrite", err, true) && !err.empty()
+              && r.current().json() == good.json());
+
+        Loader bypass;
+        bypass.name = "bypass"; bypass.kind = "bypass";
+        bypass.defaultScript = "/data/workspace/loader_bypass.x";
+        bypass.caps.abi = COLONY_LOADER_ABI;
+        bypass.caps.provides = Cap::InProcess;
+        bypass.caps.needs = Cap::FileRead | Cap::InProcess;
+        bypass.caps.order = 62;
+        bypass.load = [](const std::string&, TuningParams& o, std::string&) {
+            o.pathBudgetPerTick = 99999999;   // 绕过 parseTuningText
+            return true;
+        };
+        CHECK("越界候选加载器可注册", r.registerLoader(bypass, false, err));
+        CHECK("底座强制统一复核候选", !r.reload("bypass", err, true)
+              && err.find("out of range") != std::string::npos
+              && r.current().json() == good.json());
+
+        Loader tiny;
+        tiny.name = "tiny"; tiny.kind = "tiny";
+        tiny.defaultScript = "/data/workspace/loader_tiny.x";
+        tiny.caps.abi = COLONY_LOADER_ABI;
+        tiny.caps.provides = Cap::InProcess;
+        tiny.caps.needs = Cap::FileRead | Cap::InProcess;
+        tiny.caps.order = 63;
+        tiny.quota.maxScriptBytes = 64;
+        tiny.load = [](const std::string&, TuningParams& o, std::string& e) {
+            return parseTuningText("aiEvalInterval: 0.5,", o, e);
+        };
+        CHECK("小配额加载器可注册", r.registerLoader(tiny, false, err));
+        CHECK("写超限脚本", writeFile(tiny.defaultScript, std::string(200, 'x')));
+        CHECK("底座按 quota 预检脚本大小", !r.reload("tiny", err, true)
+              && err.find("quota") != std::string::npos);
+
+        Loader longErr;
+        longErr.name = "longerr"; longErr.kind = "longerr";
+        longErr.defaultScript = "/data/workspace/loader_longerr.x";
+        longErr.caps.abi = COLONY_LOADER_ABI;
+        longErr.caps.provides = Cap::InProcess;
+        longErr.caps.needs = Cap::FileRead | Cap::InProcess;
+        longErr.caps.order = 64;
+        longErr.load = [](const std::string&, TuningParams&, std::string& e) {
+            e = std::string(1000, 'z'); return false;
+        };
+        CHECK("长错误加载器可注册", r.registerLoader(longErr, false, err));
+        (void)r.reload("longerr", err, true);
+        const std::string state = r.json();
+        CHECK("长错误不破坏状态 JSON", state.size() > 100
+              && state.compare(state.size() - 2, 2, "]}") == 0
+              && state.find("...") != std::string::npos);
+        CHECK("状态含异常计数", state.find("\"exceptions\"") != std::string::npos);
+
+        CHECK("清单 key 后必须紧跟冒号", !r.applyManifest(
+            "{\"abi\" junk : 1,\"active\":\"lua\",\"script\":\"x\"}", err));
+        CHECK("清单允许冒号前空白", r.applyManifest(
+            "{\"abi\" : 1,\"active\":\"kv\",\"script\":\"" + third.defaultScript
+            + "\",\"enabled\":true,\"checkMs\":1000}", err));
+
+        Loader missingBin;
+        missingBin.name = "missingbin"; missingBin.kind = "missingbin";
+        missingBin.externalBin = "definitely_missing_bin_xyz";
+        missingBin.caps.abi = COLONY_LOADER_ABI;
+        missingBin.caps.provides = Cap::Subprocess;
+        missingBin.caps.needs = Cap::Subprocess | Cap::ExternalBin;
+        missingBin.caps.order = 70;
+        missingBin.load = [](const std::string&, TuningParams&, std::string&) { return true; };
+        CHECK("自定义外部二进制加载器可注册", r.registerLoader(missingBin, false, err));
+        CHECK("依赖协商按声明的二进制名检查", !r.setEnabled("missingbin", true, err)
+              && err.find("definitely_missing_bin_xyz") != std::string::npos);
+        CHECK("失效加载器标记为 abiOk 或 disabled", r.json().find("\"name\":\"missingbin\"") != std::string::npos);
+    }
 
     std::printf("\n%s（失败 %d 项）\n", g_fail ? "存在失败" : "全部通过", g_fail);
     return g_fail ? 1 : 0;

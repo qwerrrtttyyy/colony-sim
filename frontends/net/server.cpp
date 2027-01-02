@@ -344,6 +344,7 @@ public:
         // 的 ~2ms 开销累积进周期，100Hz 配置实测只有 ~83Hz。
         uint64_t nextFrameMs = wallMs() + static_cast<uint64_t>(frameIntervalMs_);
         while (g_running) {
+          try {
             // 监听 fd + 所有 WS 连接；超时按「距下一帧」动态收敛，
             // 上限 5ms 保证命令/连接事件不被帧节拍饿死。
             const uint64_t beforeMs = wallMs();
@@ -385,6 +386,17 @@ public:
             if (g_reload) { g_reload = 0; (void)loaderRegistry().reloadActive(merr_, true); }
             else (void)loaderRegistry().checkMtime(ms);
             flushAll();   // 续发上一轮 EAGAIN 残留的字节
+            consecutiveCatch_ = 0;   // 正常走完一轮即清零
+          } catch (...) {
+            // 单轮异常（含第三方加载器回调 / 帧构造 / 内存分配）不再终止进程。
+            // 连续异常说明状态已不可信，累计到阈值才收敛退出，避免无限刷屏。
+            ++loopExceptions_;
+            if (++consecutiveCatch_ >= 8) {
+                std::fprintf(stderr, "loop exception storm, stopping\n");
+                g_running = 0; break;
+            }
+            nextFrameMs = wallMs() + static_cast<uint64_t>(frameIntervalMs_);
+          }
         }
     }
 
@@ -412,6 +424,8 @@ private:
     uint64_t apiWindowMs_ = 0;
     int apiTokens_ = 240;
     uint64_t wsRejected_ = 0;       // 被协议校验拒绝的 WS 连接数（可观测性）
+    uint64_t loopExceptions_ = 0;   // 主循环捕获并恢复的异常数（正常恒 0）
+    int consecutiveCatch_ = 0;
     // ---------- 热更新：统一加载器底座 ----------
     int apiTokensPerSec_ = 240, wsOutLimit_ = 512 * 1024;
     std::string merr_;                 // run() 里 SIGHUP 重载的错误暂存
@@ -928,6 +942,7 @@ private:
                 "\"historySamples\":%zu,\"historyCapacity\":%d,\"repairs\":%llu,"
                 "\"coroutineExceptions\":%llu,\"wsRejected\":%llu,"
                 "\"hotReloads\":%llu,\"hotReloadFails\":%llu,\"tuningVersion\":%llu,"
+                "\"loaderExceptions\":%llu,\"loopExceptions\":%llu,"
                 "\"terrainRevision\":%llu}",
                 static_cast<unsigned long long>(app_.tickCount()),
                 static_cast<unsigned long long>(seq_), s.stats.tickMs, s.stats.evals,
@@ -941,6 +956,8 @@ private:
                 static_cast<unsigned long long>(loaderRegistry().totalReloads()),
                 static_cast<unsigned long long>(loaderRegistry().totalFails()),
                 static_cast<unsigned long long>(loaderRegistry().tuningVersion()),
+                static_cast<unsigned long long>(loaderRegistry().exceptions()),
+                static_cast<unsigned long long>(loopExceptions_),
                 static_cast<unsigned long long>(app_.terrainRevision()));
             res.body = b; return res;
         }
@@ -952,6 +969,8 @@ private:
             kv(o, "hotReloads", loaderRegistry().totalReloads());
             kv(o, "hotReloadFails", loaderRegistry().totalFails());
             kv(o, "tuningVersion", loaderRegistry().tuningVersion());
+            kv(o, "loaderExceptions", loaderRegistry().exceptions());
+            kv(o, "loopExceptions", loopExceptions_);
             kv(o, "pop", s.stats.pop);
             kv(o, "cap", s.ag.cap);
             kv(o, "freeSlots", s.freeSlotCount());
@@ -1023,10 +1042,11 @@ private:
             if (!adminToken_.empty() && req.adminToken != adminToken_) {
                 res.code = 403; res.body = "{\"ok\":false,\"error\":\"forbidden\"}"; return res;
             }
-            if (ms - loaderRegistry().lastReloadMs() < 200) {
+            if (ms - loaderRegistry().lastManualReloadMs() < 200) {
                 res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
             }
             const std::string name = qval(req.query, "name");
+            loaderRegistry().noteManualReload(ms);   // 全局冷却：按名重载也受保护
             std::string e;
             const bool ok = name.empty()
                 ? loaderRegistry().reloadActive(e, true)

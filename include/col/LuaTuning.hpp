@@ -20,6 +20,8 @@ namespace col {
 
 // 执行 path 里的 Lua 脚本，取全局 `tuning` 表并转成 "key: value" 文本，
 // 再交给 parseTuningText 校验。失败时 out 保持不变，err 给出原因。
-bool runLuaTuning(const std::string& path, TuningParams& out, std::string& err);
+bool runLuaTuning(const std::string& path, TuningParams& out, std::string& err,
+                  size_t memoryLimitBytes = 4ull * 1024 * 1024,
+                  uint64_t instructionLimit = 200000);
 
 } // namespace col

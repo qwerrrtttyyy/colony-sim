@@ -26,7 +26,8 @@ namespace col {
 // ABI：加载器接口与清单格式的版本。不兼容时拒绝注册 / 拒绝清单。
 inline constexpr uint32_t COLONY_LOADER_ABI = 1;
 // 底座自身版本（与游戏版本号独立演进）
-inline constexpr const char* COLONY_LOADER_BASE_VERSION = "1.0.0";
+inline constexpr const char* COLONY_LOADER_BASE_VERSION = "1.1.0";
+inline constexpr size_t MAX_LOADERS = 64;
 
 // 能力位：声明加载器需要底座提供或自身具备的能力，用于依赖协商。
 enum class Cap : uint32_t {
@@ -69,6 +70,7 @@ struct Loader {
     std::string name;
     std::string kind;                   // "lua" / "builtin" / "node" / 第三方自定义
     std::string defaultScript;          // 该加载器自己的默认脚本（清单可覆盖 active 的）
+    std::string externalBin;            // ExternalBin 能力依赖的可执行文件名（如 "node"）
     LoaderCaps caps;
     LoaderQuota quota;
     std::function<bool(const std::string& path, TuningParams& out, std::string& err)> load;
@@ -138,13 +140,17 @@ public:
     [[nodiscard]] uint64_t totalFails() const;
     [[nodiscard]] uint64_t tuningVersion() const;
     [[nodiscard]] uint64_t lastReloadMs() const;
+    [[nodiscard]] uint64_t lastManualReloadMs() const { return lastManualReloadMs_; }
+    void noteManualReload(uint64_t nowMs) { lastManualReloadMs_ = nowMs; }
+    [[nodiscard]] uint64_t exceptions() const { return exceptions_; }
 
 private:
     std::vector<LoaderSlot> slots_;
     LoaderManifest manifest_;
     std::string active_;
     std::string lastError_;
-    uint64_t lastCheckMs_ = 0;
+    uint64_t lastCheckMs_ = 0, lastManualReloadMs_ = 0;
+    uint64_t exceptions_ = 0;   // 被底座捕获的加载器回调异常数（正常恒 0）
     TuningParams current_;      // 最后一次成功 apply 的参数（可观测用）
     ApplyFn apply_;
     LoaderSlot* slot(const std::string& name);

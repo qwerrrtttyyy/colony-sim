@@ -16,10 +16,7 @@ extern "C" {
 namespace col {
 namespace {
 
-constexpr size_t LUA_MEM_LIMIT = 4ull * 1024 * 1024;   // allocator 硬上限
-constexpr int LUA_INSN_LIMIT = 200000;                 // 指令数上限
-
-struct MemCtx { size_t used = 0; };
+struct MemCtx { size_t used = 0; size_t limit = 4ull * 1024 * 1024; };
 
 void* boundedAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     auto* m = static_cast<MemCtx*>(ud);
@@ -33,7 +30,7 @@ void* boundedAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
         return nullptr;
     }
     const size_t newUsed = (m->used > osize ? m->used - osize : 0) + nsize;
-    if (newUsed > LUA_MEM_LIMIT) return nullptr;   // OOM 由 Lua 转成可捕获错误
+    if (newUsed > m->limit) return nullptr;   // OOM 由 Lua 转成可捕获错误
     void* p = std::realloc(ptr, nsize);
     if (p) m->used = newUsed;
     return p;
@@ -92,7 +89,8 @@ std::string tableToText(lua_State* L, int idx, std::string& err) {
 
 } // namespace
 
-bool runLuaTuning(const std::string& path, TuningParams& out, std::string& err) {
+bool runLuaTuning(const std::string& path, TuningParams& out, std::string& err,
+                  size_t memoryLimitBytes, uint64_t instructionLimit) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open lua script"; return false; }
     if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); err = "seek failed"; return false; }
@@ -108,11 +106,13 @@ bool runLuaTuning(const std::string& path, TuningParams& out, std::string& err) 
     std::fclose(f);
 
     MemCtx mem;
+    mem.limit = std::clamp<size_t>(memoryLimitBytes, 64 * 1024, 64ull * 1024 * 1024);
+    const int insnLimit = static_cast<int>(std::clamp<uint64_t>(instructionLimit, 1000, 10000000));
     lua_State* L = lua_newstate(boundedAlloc, &mem);
     if (!L) { err = "lua state alloc failed"; return false; }
     openSafeLibs(L);
     // LUA_MASKCOUNT：每 LUA_INSN_LIMIT 条指令触发一次 hook
-    lua_sethook(L, insnHook, LUA_MASKCOUNT, LUA_INSN_LIMIT);
+    lua_sethook(L, insnHook, LUA_MASKCOUNT, insnLimit);
 
     bool ok = false;
     if (luaL_loadbuffer(L, src.data(), src.size(), "=tuning.lua") != LUA_OK) {

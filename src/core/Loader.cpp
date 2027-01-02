@@ -5,9 +5,11 @@
 #include <col/LuaTuning.hpp>
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace col {
@@ -36,14 +38,22 @@ std::string jesc(const std::string& s) {
     return o + "\"";
 }
 
+// 错误信息可能来自 Lua 编译错误（含源码片段），先裁剪再转义，
+// 避免长错误把固定缓冲截断成非法 JSON。
+std::string clampErr(const std::string& s) {
+    constexpr size_t LIMIT = 256;
+    return jesc(s.size() > LIMIT ? s.substr(0, LIMIT) + "..." : s);
+}
+
 // 极简 JSON 标量读取：只认 "key": value，值允许字符串 / 数字 / true / false。
 // 不做完整 JSON 解析，清单是底座自有格式，非法内容一律拒绝。
 bool scalarString(const std::string& t, const char* key, std::string& out) {
     const std::string pat = std::string("\"") + key + "\"";
     const size_t k = t.find(pat);
     if (k == std::string::npos) return false;
-    size_t p = t.find(':', k + pat.size());
-    if (p == std::string::npos) return false;
+    size_t p = k + pat.size();
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\n' || t[p] == '\r')) ++p;
+    if (p >= t.size() || t[p] != ':') return false;   // 冒号必须紧跟 key
     ++p;
     while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\n' || t[p] == '\r')) ++p;
     if (p >= t.size() || t[p] != '"') return false;
@@ -57,8 +67,9 @@ bool scalarInt(const std::string& t, const char* key, int64_t& out) {
     const std::string pat = std::string("\"") + key + "\"";
     const size_t k = t.find(pat);
     if (k == std::string::npos) return false;
-    size_t p = t.find(':', k + pat.size());
-    if (p == std::string::npos) return false;
+    size_t p = k + pat.size();
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\n' || t[p] == '\r')) ++p;
+    if (p >= t.size() || t[p] != ':') return false;
     ++p;
     while (p < t.size() && (t[p] == ' ' || t[p] == '\t')) ++p;
     char* end = nullptr;
@@ -71,8 +82,9 @@ bool scalarBool(const std::string& t, const char* key, bool& out) {
     const std::string pat = std::string("\"") + key + "\"";
     const size_t k = t.find(pat);
     if (k == std::string::npos) return false;
-    size_t p = t.find(':', k + pat.size());
-    if (p == std::string::npos) return false;
+    size_t p = k + pat.size();
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\n' || t[p] == '\r')) ++p;
+    if (p >= t.size() || t[p] != ':') return false;
     p = t.find_first_not_of(" \t\n\r", p + 1);
     if (p == std::string::npos) return false;
     if (t.compare(p, 4, "true") == 0) { out = true; return true; }
@@ -117,25 +129,28 @@ std::string LoaderCaps::json() const {
     return b;
 }
 std::string LoaderManifest::json() const {
-    char b[320];
-    std::snprintf(b, sizeof(b),
-        "{\"abi\":%u,\"active\":%s,\"script\":%s,\"enabled\":%s,\"checkMs\":%d}",
-        abi, jesc(active).c_str(), jesc(script).c_str(), enabled ? "true" : "false", checkMs);
-    return b;
+    // 动态拼接：script 上限 512 字节，固定缓冲会被截断成非法 JSON
+    return "{\"abi\":" + std::to_string(abi)
+        + ",\"active\":" + jesc(active)
+        + ",\"script\":" + jesc(script)
+        + ",\"enabled\":" + std::string(enabled ? "true" : "false")
+        + ",\"checkMs\":" + std::to_string(checkMs) + "}";
 }
 std::string LoaderSlot::json() const {
-    char b[512];
-    std::snprintf(b, sizeof(b),
-        "{\"name\":%s,\"kind\":%s,\"official\":%s,\"enabled\":%s,\"script\":%s,\"caps\":%s,\"quota\":%s,"
-        "\"version\":%llu,\"reloads\":%llu,\"fails\":%llu,\"mtimeMs\":%llu,"
-        "\"lastReloadMs\":%llu,\"lastError\":%s}",
-        jesc(loader.name).c_str(), jesc(loader.kind).c_str(),
-        official ? "true" : "false", enabled ? "true" : "false", jesc(script).c_str(),
-        loader.caps.json().c_str(), loader.quota.json().c_str(),
-        static_cast<unsigned long long>(version), static_cast<unsigned long long>(reloads),
-        static_cast<unsigned long long>(fails), static_cast<unsigned long long>(mtimeMs),
-        static_cast<unsigned long long>(lastReloadMs), jesc(lastError).c_str());
-    return b;
+    return "{\"name\":" + jesc(loader.name)
+        + ",\"kind\":" + jesc(loader.kind)
+        + ",\"official\":" + std::string(official ? "true" : "false")
+        + ",\"enabled\":" + std::string(enabled ? "true" : "false")
+        + ",\"abiOk\":" + std::string(loader.caps.abi == COLONY_LOADER_ABI ? "true" : "false")
+        + ",\"script\":" + jesc(script)
+        + ",\"caps\":" + loader.caps.json()
+        + ",\"quota\":" + loader.quota.json()
+        + ",\"version\":" + std::to_string(version)
+        + ",\"reloads\":" + std::to_string(reloads)
+        + ",\"fails\":" + std::to_string(fails)
+        + ",\"mtimeMs\":" + std::to_string(mtimeMs)
+        + ",\"lastReloadMs\":" + std::to_string(lastReloadMs)
+        + ",\"lastError\":" + clampErr(lastError) + "}";
 }
 
 LoaderRegistry& loaderRegistry() { static LoaderRegistry r; return r; }
@@ -163,8 +178,11 @@ bool LoaderRegistry::dependenciesOk(const LoaderSlot& s, std::string& err) const
     if (hasCap(c.needs, Cap::InProcess) && hasCap(c.needs, Cap::Subprocess)) {
         err = "conflicting requires: " + s.loader.name; return false;
     }
-    if (hasCap(c.needs, Cap::ExternalBin) && !externalBinaryAvailable("node")) {
-        err = "external binary unavailable: node"; return false;
+    if (hasCap(c.needs, Cap::ExternalBin)) {
+        const std::string bin = s.loader.externalBin.empty() ? "node" : s.loader.externalBin;
+        if (!externalBinaryAvailable(bin)) {
+            err = "external binary unavailable: " + bin; return false;
+        }
     }
     if (hasCap(c.needs, Cap::Subprocess) && !hasCap(c.provides, Cap::Subprocess)) {
         err = "subprocess capability not provided: " + s.loader.name; return false;
@@ -179,12 +197,13 @@ bool LoaderRegistry::registerLoader(Loader l, bool official, std::string& err) {
     if (l.name.empty() || l.kind.empty() || !l.load) { err = "incomplete loader"; return false; }
     if (l.name.size() > 32 || l.kind.size() > 32) { err = "name/kind too long"; return false; }
     if (slot(l.name)) { err = "duplicate loader: " + l.name; return false; }
+    if (slots_.size() >= MAX_LOADERS) { err = "too many loaders"; return false; }
     LoaderSlot s;
     s.loader = std::move(l); s.official = official;
     s.script = s.loader.defaultScript;
     // 禁用外部依赖缺失的加载器不阻断注册，只在 reload / 清单选择时明确拒绝
     if (hasCap(s.loader.caps.needs, Cap::ExternalBin))
-        s.enabled = externalBinaryAvailable("node");
+        s.enabled = externalBinaryAvailable(s.loader.externalBin.empty() ? "node" : s.loader.externalBin);
     slots_.push_back(std::move(s));
     // 按 caps.order 稳定排序，保证发现顺序与加载顺序不依赖注册调用顺序
     std::stable_sort(slots_.begin(), slots_.end(), [](const LoaderSlot& a, const LoaderSlot& b) {
@@ -208,8 +227,9 @@ void LoaderRegistry::registerOfficial(bool includeNode) {
         l.quota.maxScriptBytes = MAX_SCRIPT_BYTES;
         l.quota.memoryLimitBytes = 4ull * 1024 * 1024;
         l.quota.instructionLimit = 200000;
-        l.load = [](const std::string& p, TuningParams& o, std::string& e) {
-            return runLuaTuning(p, o, e);
+        const LoaderQuota q = l.quota;
+        l.load = [q](const std::string& p, TuningParams& o, std::string& e) {
+            return runLuaTuning(p, o, e, q.memoryLimitBytes, q.instructionLimit);
         };
         (void)r.registerLoader(std::move(l), true, err);
     }
@@ -231,6 +251,7 @@ void LoaderRegistry::registerOfficial(bool includeNode) {
     if (includeNode && !r.find("node")) {
         Loader l;
         l.name = "node"; l.kind = "node"; l.defaultScript = "scripts/tuning.js";
+        l.externalBin = "node";
         l.caps.abi = COLONY_LOADER_ABI;
         l.caps.provides = Cap::Subprocess | Cap::Sandboxed | Cap::Deterministic;
         l.caps.needs = Cap::FileRead | Cap::Subprocess | Cap::ExternalBin | Cap::Sandboxed;
@@ -238,8 +259,9 @@ void LoaderRegistry::registerOfficial(bool includeNode) {
         l.quota.maxScriptBytes = MAX_SCRIPT_BYTES;
         l.quota.maxOutputBytes = MAX_SCRIPT_BYTES;
         l.quota.timeoutMs = 1500;
-        l.load = [](const std::string& p, TuningParams& o, std::string& e) {
-            return runNodeTuning(p, o, e, 1500);
+        const LoaderQuota q = l.quota;
+        l.load = [q](const std::string& p, TuningParams& o, std::string& e) {
+            return runNodeTuning(p, o, e, q.timeoutMs, q.maxOutputBytes);
         };
         (void)r.registerLoader(std::move(l), true, err);
     }
@@ -253,7 +275,11 @@ bool LoaderRegistry::setEnabled(const std::string& name, bool on, std::string& e
         s->enabled = true;
     } else {
         s->enabled = false;
-        if (active_ == name) active_.clear();
+        // 禁用 active 会让热更新静默失效：留痕便于 /api/plugins 定位
+        if (active_ == name) {
+            active_.clear();
+            lastError_ = "active loader disabled: " + name;
+        }
     }
     err.clear();
     return true;
@@ -276,7 +302,10 @@ bool LoaderRegistry::unload(const std::string& name, std::string& err) {
     s->version = 0; s->reloads = 0; s->fails = 0;
     s->mtimeMs = 0; s->lastReloadMs = 0; s->failedStamp = 0;
     s->lastError.clear();
-    if (active_ == name) active_.clear();
+    if (active_ == name) {
+        active_.clear();
+        lastError_ = "active loader unloaded: " + name;
+    }
     err.clear();
     return true;
 }
@@ -334,23 +363,45 @@ bool LoaderRegistry::reload(const std::string& name, std::string& err, bool forc
     if (!s) { err = "unknown loader: " + name; return false; }
     if (!s->enabled) { err = "loader disabled: " + name; return false; }
     if (!dependenciesOk(*s, err)) { ++s->fails; s->lastError = err; return false; }
-    const std::string& path = s->script.empty() ? manifest_.script : s->script;
+    const std::string path = s->script.empty() ? manifest_.script : s->script;
     const uint64_t stamp = scriptMtimeMs(path);
     if (!force && stamp && stamp == s->mtimeMs && s->version > 0) {
         err.clear(); return true;    // 无变更：不重复执行
     }
-    TuningParams cand;
-    std::string e;
     ++s->reloads;
-    const bool ok = s->loader.load(path, cand, e);
     s->mtimeMs = stamp;
     s->lastReloadMs = nowMs();
-    if (!ok) {
+    auto fail = [&](const std::string& e) {
         ++s->fails; s->lastError = e; s->failedStamp = stamp;
         lastError_ = e; err = e;
         return false;               // 候选未写入，上一版完好
+    };
+    // 配额由底座落实一部分：脚本大小预检，避免执行原语面对超限文件
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0
+        && static_cast<uint64_t>(st.st_size) > s->loader.quota.maxScriptBytes) {
+        return fail("script exceeds loader quota");
     }
-    if (apply_) apply_(cand);        // 唯一的原子替换点，由应用层注入
+    TuningParams cand;
+    // 哨兵：第三方 load 若「返回 true 却没写 out」，不得把默认值当成功结果写入
+    cand.aiEvalInterval = std::numeric_limits<float>::quiet_NaN();
+    std::string e;
+    bool ok = false;
+    try {
+        ok = s->loader.load(path, cand, e);
+    } catch (...) {           // 加载器回调是编译期注册的 C++ 代码，异常必须收敛在底座内
+        ++exceptions_;
+        return fail("loader threw exception");
+    }
+    if (!ok) return fail(e.empty() ? "loader failed" : e);
+    // 统一复核：无论加载器是否走 parseTuningText，候选都必须通过同一套白名单/范围/语义
+    if (!validateTuningParams(cand, e)) return fail(e);
+    try {
+        if (apply_) apply_(cand);   // 唯一的原子替换点，由应用层注入
+    } catch (...) {
+        ++exceptions_;
+        return fail("apply callback threw exception");
+    }
     current_ = cand;
     ++s->version;
     s->lastError.clear(); s->failedStamp = 0;
@@ -368,12 +419,16 @@ bool LoaderRegistry::checkMtime(uint64_t nowMs) {
     if (nowMs - lastCheckMs_ < static_cast<uint64_t>(manifest_.checkMs)) return false;
     lastCheckMs_ = nowMs;
     LoaderSlot* s = slot(active_);
-    if (!s || !s->enabled) return false;
+    if (!s || !s->enabled) {
+        if (lastError_.empty()) lastError_ = "active loader not available";
+        return false;
+    }
     const uint64_t stamp = scriptMtimeMs(s->script.empty() ? manifest_.script : s->script);
     // 失败退避：同一版本坏脚本不反复占用执行配额
     if (!stamp || (stamp == s->mtimeMs && s->version > 0) || stamp == s->failedStamp) return false;
     std::string err;
-    (void)reload(active_, err, false);
+    try { (void)reload(active_, err, false); }
+    catch (...) { ++exceptions_; lastError_ = "mtime check threw exception"; }
     return true;
 }
 
@@ -382,7 +437,9 @@ std::string LoaderRegistry::json() const {
         + ",\"abi\":" + std::to_string(COLONY_LOADER_ABI)
         + ",\"manifest\":" + manifest_.json()
         + ",\"active\":" + jesc(active_)
-        + ",\"lastError\":" + jesc(lastError_)
+        + ",\"lastError\":" + clampErr(lastError_)
+        + ",\"exceptions\":" + std::to_string(exceptions_)
+        + ",\"lastManualReloadMs\":" + std::to_string(lastManualReloadMs_)
         + ",\"loaders\":[";
     for (size_t i = 0; i < slots_.size(); ++i) {
         if (i) o += ',';

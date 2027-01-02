@@ -124,9 +124,27 @@ bool parseTuningText(const std::string& text, TuningParams& out, std::string& er
         }
         seen[fi] = true;
     }
-    // 语义约束：错峰步长不能超过重估周期，否则 evalT 恒负导致全量重估
-    if (cand.aiEvalStagger >= cand.aiEvalInterval) { err = "aiEvalStagger >= aiEvalInterval"; return false; }
+    if (!validateTuningParams(cand, err)) return false;
     out = cand;                                     // 全部通过才一次性替换
+    err.clear();
+    return true;
+}
+
+bool validateTuningParams(const TuningParams& p, std::string& err) {
+    for (const auto& f : FIELDS) {
+        const double v = f.fp ? static_cast<double>(p.*(f.fp))
+                              : static_cast<double>(p.*(f.ip));
+        if (!std::isfinite(v) || v < f.lo || v > f.hi) {
+            err = "out of range: " + std::string(f.name); return false;
+        }
+        if (f.ip && std::floor(v) != v) {
+            err = "expect integer: " + std::string(f.name); return false;
+        }
+    }
+    // 错峰步长不能超过重估周期，否则 evalT 恒负导致每 tick 全量重估
+    if (p.aiEvalStagger >= p.aiEvalInterval) {
+        err = "aiEvalStagger >= aiEvalInterval"; return false;
+    }
     err.clear();
     return true;
 }
@@ -148,8 +166,10 @@ bool loadTuningFile(const std::string& path, TuningParams& out, std::string& err
     return parseTuningText(text, out, err);
 }
 
-bool runNodeTuning(const std::string& path, TuningParams& out, std::string& err, int timeoutMs) {
+bool runNodeTuning(const std::string& path, TuningParams& out, std::string& err,
+                   int timeoutMs, size_t maxOutputBytes) {
     timeoutMs = std::clamp(timeoutMs, 100, 5000);
+    maxOutputBytes = std::clamp<size_t>(maxOutputBytes, 1024, MAX_SCRIPT_BYTES);
     int fds[2];
     if (::pipe(fds) != 0) { err = "pipe failed"; return false; }
     const pid_t pid = ::fork();
@@ -181,7 +201,7 @@ bool runNodeTuning(const std::string& path, TuningParams& out, std::string& err,
         if (pr == 0) { timedOut = true; break; }
         const ssize_t n = ::read(fds[0], tmp, sizeof(tmp));
         if (n > 0) {
-            if (buf.size() + static_cast<size_t>(n) > MAX_SCRIPT_BYTES) { overflow = true; break; }
+            if (buf.size() + static_cast<size_t>(n) > maxOutputBytes) { overflow = true; break; }
             buf.append(tmp, static_cast<size_t>(n));
         } else if (n == 0) break;                       // EOF
         else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;

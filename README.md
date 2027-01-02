@@ -1,4 +1,4 @@
-# 殖民地模拟 · v0.0.1.alpha.6 · Colony Sim
+# 殖民地模拟 · v0.0.1.alpha.7 · Colony Sim
 
 一个用 **C++20 + SDL2/SDL3** 编写的 2.5D 等距像素风殖民地模拟游戏。
 程序化生成地形与自然资源，支持世界存档；默认 32 人的小社群由**效用 AI + C++20 协程**驱动（可配置至 2400），
@@ -560,4 +560,17 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 - **清单**：`abi` / `active` / `script` / `enabled` / `checkMs`；ABI 不匹配拒绝整份清单，未知或禁用 active 明确拒绝；每个加载器有独立 `defaultScript`，按名重载不会串用他人脚本。
 - **兼容**：`--script` / `--script-engine` 保留为覆盖，新增 `--manifest`；`/api/hotreload` 口径不变，字段只做加法。
 
-新增 `make loadertest` 48 项回归（含第三方加载器接入示例）；全套 826 项 PASS / 0 FAIL。设计与接入规范见 `Plugin-Loader-底座设计.md`，发布说明见 `发布说明-v0.0.1.alpha.6.md`。
+新增 `make loadertest` 48 项回归（含第三方加载器接入示例）；全套 826 项 PASS / 0 FAIL。设计与接入规范见 `Plugin-Loader-底座设计.md`，发布说明见 `发布说明-v0.0.1.alpha.7.md`。
+
+---
+
+## v0.0.1.alpha.7 · 底座审查与增稳
+
+- **异常隔离**：底座 `try/catch` 包住 `load` 与 `apply_`（`loaderExceptions` 计数），主循环加护栏（`loopExceptions` 计数、连续 8 次才收敛退出）；第三方加载器抛错不再终止进程。
+- **输出健壮**：`/api/plugins` 的状态 JSON 改动态拼接，长错误裁剪 256 字节，杜绝固定缓冲截断成非法 JSON。
+- **冷却补齐**：手动重载改用底座全局冷却，`POST /api/plugins/reload?name=xxx` 无法绕过 200ms 限制反复触发子进程超时。
+- **配额生效**：底座按 `quota.maxScriptBytes` 预检；Lua 内存/指令、Node 超时/输出上限由各自 quota 驱动执行原语。
+- **单一校验口径**：新增 `validateTuningParams()`（与 `parseTuningText` 共用字段表），底座写入前强制复核候选；NaN 哨兵拦截「返回 true 但未写」。
+- **解析与协商收紧**：清单 key 后必须紧跟冒号；`externalBin` 由加载器声明；`MAX_LOADERS` 上限、`abiOk` 标记、禁用/卸载 active 留痕。
+
+新增 18 项审查回归，全套 862 项 PASS / 0 FAIL；ASan/UBSan 下 508 项 PASS 无内存错误与 UB。详见 `审查报告-加载器底座与增稳.md` 与 `发布说明-v0.0.1.alpha.7.md`。

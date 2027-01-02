@@ -39,6 +39,10 @@ struct TuningParams {
 // out 在成功时被完整覆盖，失败时保持原值不变（调用方可直接回滚）。
 bool parseTuningText(const std::string& text, TuningParams& out, std::string& err);
 
+// 直接对 TuningParams 做同一套范围/语义校验（与 parseTuningText 共用 FIELDS）。
+// 供加载器底座在写入应用前复核第三方加载器构造的候选值，口径唯一。
+bool validateTuningParams(const TuningParams& p, std::string& err);
+
 // 读文件并解析。文件超限 / 打不开返回 false。
 bool loadTuningFile(const std::string& path, TuningParams& out, std::string& err);
 
@@ -46,7 +50,7 @@ bool loadTuningFile(const std::string& path, TuningParams& out, std::string& err
 // 超时 / 输出超限 / node 不存在 / 非零退出均返回 false（调用方保留上一版）。
 // timeoutMs 上限 5000，输出上限 MAX_SCRIPT_BYTES。
 bool runNodeTuning(const std::string& path, TuningParams& out, std::string& err,
-                   int timeoutMs = 1500);
+                   int timeoutMs = 1500, size_t maxOutputBytes = MAX_SCRIPT_BYTES);
 
 // 文件修改时间（毫秒）；不存在返回 0。用于低频 mtime 轮询触发热重载。
 uint64_t scriptMtimeMs(const std::string& path);
