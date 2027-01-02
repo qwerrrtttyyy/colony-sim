@@ -11,7 +11,7 @@ int main(){
       cs += (double)s.ag.x[i]+s.ag.y[i]; bits += (uint64_t)s.ag.beh[i]*(i+1); }
     std::printf("%d×%d: %lluull, %.6f, %lluull, %d, %d, %d\n",
       A[k],T[k],(unsigned long long)s.rng.state(),cs,(unsigned long long)bits,
-      s.stats.pop,s.world.stock.food,s.hutCount);
+      s.stats.pop,s.colonyStock(0).food,s.hutCount);
   }
   return 0;
 }

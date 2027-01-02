@@ -167,6 +167,12 @@ std::string agentJson(const Sim& sim, int id) {
     kv(o, "happiness", sim.ag.happiness[id]);
     kv(o, "hut", sim.ag.hut[id]);
     kv(o, "colony", sim.colonyOf(id));
+    kvs(o, "name", sim.agentName(id));
+    kvs(o, "nameStyle", nameStyleName(sim.nameStyle()));
+    kv(o, "parentA", sim.parentOf(id, 0));
+    kv(o, "parentB", sim.parentOf(id, 1));
+    kv(o, "isLeader", sim.isLeader(id));
+    kv(o, "isSteward", sim.isSteward(id));
     kv(o, "vision", sim.visionRadius(id));
     kv(o, "sharedVision", sim.sharedVision(id));
     const AgentContext& c = sim.agentContext(id);
@@ -194,6 +200,7 @@ std::string openApiJson() {
         "/api/state", "/api/stats", "/api/diagnostics", "/api/decree", "/api/log",
         "/api/agents", "/api/agents/{id}", "/api/history", "/api/snapshot",
         "/api/terrain", "/api/colonies", "/api/colonies/{id}", "/api/climate",
+        "/api/plan", "/api/names", "/api/regime",
         "/api/join", "/api/handshake", "/api/frame", "/api/command", "/api/admin"
     };
     std::string o = "{\"service\":\"colony-sim\",\"protocol\":\"colony/2\",";
@@ -716,7 +723,15 @@ private:
                 CTX_KNOWN_DECAY, CTX_OUTCOME_DECAY, CTX_GOAL_AVOID,
                 CTX_TRAIT_EFFECT, CTX_MEMORY_EFFECT, AGCTX_REC,
                 MAX_VIEWPORT_HALF, MAX_TICKS_PER_COMMAND, MAX_WS_MESSAGE);
-            res.body = b; return res;
+            std::string cfg(b);
+            cfg.pop_back();   // 去掉结尾 '}'，追加政体与名称常量
+            cfg += std::string(",\"government\":{\"defaultRegime\":0,\"regimes\":[\"世袭首领制\",\"据点选举制\"]")
+                 + ",\"planDuration\":" + std::to_string(PLAN_DURATION)
+                 + ",\"electionInterval\":" + std::to_string(ELECTION_INTERVAL)
+                 + ",\"historyCapacity\":" + std::to_string(GOV_HISTORY_CAPACITY)
+                 + "},\"names\":{\"defaultStyle\":0,\"styles\":[\"中文姓名\",\"西式名+代号\"]"
+                 + ",\"recordSize\":" + std::to_string(AGID_REC) + "}}";
+            res.body = cfg; return res;
         }
         if (path == "/api/commands") {
             std::string o = "{\"count\":" + std::to_string(static_cast<int>(Cmd::COUNT))
@@ -761,6 +776,22 @@ private:
             kvs(o, "decreeReason", councilReasonName(s.decree.reason));
             kv(o, "decreeVoters", s.decree.voters);
             kv(o, "decreeWinnerVotes", s.decree.winnerVotes);
+            const auto& gv = s.gov(s.world.activeColony);
+            kv(o, "regime", static_cast<int>(gv.regime));
+            kvs(o, "regimeName", regimeName(gv.regime));
+            kv(o, "leader", gv.leader);
+            kvs(o, "leaderName", gv.leader >= 0 ? s.agentName(gv.leader) : std::string("空缺"));
+            kv(o, "dynasty", gv.dynasty); kv(o, "elections", gv.elections);
+            kv(o, "plan", static_cast<int>(gv.plan.type));
+            kvs(o, "planName", planName(gv.plan.type));
+            kv(o, "planTarget", gv.plan.target); kv(o, "planProgress", gv.plan.progress);
+            kv(o, "planRatio", gv.plan.ratio()); kv(o, "planRemain", gv.plan.remain);
+            kv(o, "appointments", gv.appointments);
+            kv(o, "steward", gv.steward);
+            kvs(o, "stewardName", gv.steward >= 0 ? s.agentName(gv.steward) : std::string("空缺"));
+            kv(o, "ceremonyFor", gv.ceremonyFor);
+            kv(o, "ceremonyKind", gv.ceremonyKind);
+            kv(o, "planPending", gv.planPending);
             o += ",\"behaviors\":{";
             for (size_t k = 0; k < s.stats.behCounts.size(); ++k) {
                 if (k) o += ',';
@@ -849,6 +880,48 @@ private:
             }
             o += "]";
             res.body = o + ",\"history\":" + s.councilJson() + "}"; return res;
+        }
+        if (path == "/api/plan") {
+            res.body = app_.sim.planJson(); return res;
+        }
+        if (path == "/api/names" && req.method == "POST") {
+            const int style = jsonInt(req.body, "style", -1);
+            if (style < 0 || style >= static_cast<int>(NameStyle::COUNT)) {
+                res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid style\"}"; return res;
+            }
+            app_.sim.setNameStyle(static_cast<NameStyle>(style));
+            res.body = "{\"ok\":true,\"style\":" + std::to_string(style)
+                + ",\"name\":" + jesc(nameStyleName(static_cast<NameStyle>(style))) + "}";
+            return res;
+        }
+        if (path == "/api/names") {
+            const Sim& s = app_.sim;
+            std::string o = "{\"style\":" + jesc(nameStyleName(s.nameStyle()))
+                + ",\"count\":" + std::to_string(s.stats.pop) + ",\"roster\":[";
+            bool first = true;
+            for (int i = 0; i < s.ag.cap; ++i) {
+                if (!s.ag.alive[i]) continue;
+                if (!first) o += ',';
+                first = false;
+                o += "{\"id\":" + std::to_string(i)
+                   + ",\"name\":" + jesc(s.agentName(i))
+                   + ",\"ageDays\":" + std::to_string(s.ageOf(i) / DAY_LEN)
+                   + ",\"beh\":" + jesc(behName(static_cast<Beh>(s.ag.beh[i])))
+                   + ",\"colony\":" + std::to_string(s.colonyOf(i))
+                   + ",\"leader\":" + (s.isLeader(i) ? "true" : "false")
+                   + ",\"steward\":" + (s.isSteward(i) ? "true" : "false") + "}";
+            }
+            res.body = o + "]}"; return res;
+        }
+        if (path == "/api/regime" && req.method == "POST") {
+            const int cid = jsonInt(req.body, "colony", app_.sim.world.activeColony);
+            const int value = jsonInt(req.body, "value", 0);
+            const bool ok = app_.sim.setRegime(cid, static_cast<Regime>(value));
+            if (!ok) { res.code = 400; res.body = "{\"ok\":false,\"error\":\"invalid colony or regime\"}"; return res; }
+            res.body = "{\"ok\":true,\"colony\":" + std::to_string(cid)
+                + ",\"regime\":" + std::to_string(value)
+                + ",\"name\":" + jesc(regimeName(static_cast<Regime>(value))) + "}";
+            return res;
         }
         if (path == "/api/log") {
             const int lim = std::clamp(pathInt(qval(req.query, "limit").c_str()), 1, 200);
@@ -970,6 +1043,19 @@ private:
             kv(o, "stones", stones); kv(o, "huts", huts);
             const Stockpile& st = s.colonyStock(c->id);
             kv(o, "food", st.food); kv(o, "wood", st.wood); kv(o, "stone", st.stone);
+            const auto& g = s.gov(c->id);
+            kv(o, "regime", static_cast<int>(g.regime));
+            kvs(o, "regimeName", regimeName(g.regime));
+            kv(o, "leader", g.leader);
+            kvs(o, "leaderName", g.leader >= 0 ? s.agentName(g.leader) : std::string("空缺"));
+            kv(o, "dynasty", g.dynasty); kv(o, "elections", g.elections);
+            kv(o, "plan", static_cast<int>(g.plan.type));
+            kvs(o, "planName", planName(g.plan.type));
+            kv(o, "planTarget", g.plan.target); kv(o, "planProgress", g.plan.progress);
+            kv(o, "planRemain", g.plan.remain);
+            kv(o, "steward", g.steward);
+            kvs(o, "stewardName", g.steward >= 0 ? s.agentName(g.steward) : std::string("空缺"));
+            kv(o, "appointments", g.appointments);
             res.body = o + "}"; return res;
         }
         if (path == "/api/snapshot") {

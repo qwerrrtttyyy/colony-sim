@@ -20,7 +20,7 @@ uint16_t q16(float v) {
     return static_cast<uint16_t>(std::min<int>(q, 65535));
 }
 uint8_t packAttr(const Sprite& s) {
-    return static_cast<uint8_t>((s.variant & 63) | ((s.overlay & 3) << 6));
+    return static_cast<uint8_t>((s.variant & 63) | ((s.overlay & 3) << 6));   // overlay 高位在 flip 里
 }
 bool samePos(const Sprite& a, const Sprite& b) {
     return q16(a.x) == q16(b.x) && q16(a.y) == q16(b.y);
@@ -42,7 +42,7 @@ void emitFull(std::vector<uint8_t>& sb, uint32_t k, const Sprite& s) {
     putU16(sb, q16(s.x)); putU16(sb, q16(s.y));
     sb.push_back(static_cast<uint8_t>(s.kind));
     sb.push_back(packAttr(s));
-    sb.push_back(static_cast<uint8_t>((s.flip ? SPR_FLIP_MASK : 0) | (s.flip & SPR_FLIP_ELDER)));
+    sb.push_back(packSpriteFlip(s.flip, s.overlay));
 }
 }
 
@@ -172,8 +172,8 @@ std::vector<SpriteDelta> decodeSpriteDelta(const std::string& b64) {
         if (op == SPRITE_OP_FULL) {
             d.sprite.kind = static_cast<SprKind>(p[9] >= static_cast<uint8_t>(SprKind::COUNT) ? 0 : p[9]);
             d.sprite.variant = static_cast<uint8_t>(p[10] & 63);
-            d.sprite.overlay = static_cast<uint8_t>((p[10] >> 6) & 3);
-            d.sprite.flip = p[11];
+            d.sprite.overlay = unpackSpriteOverlay(p[10], p[11]);
+            d.sprite.flip = unpackSpriteFlip(p[11]);
         }
         out.push_back(d);
         i += len;

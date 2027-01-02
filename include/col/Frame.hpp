@@ -47,6 +47,7 @@ enum class Cmd : uint8_t {
     ToggleHelp, ToggleDebug, Screenshot, Escape,
     SetViewport, Tick,
     FoundColony, FocusColony,     // 全局大陆上建立 / 聚焦殖民据点
+    SetRegime, SetNameStyle,      // 切换据点制度 / 名册风格（管理员）
     COUNT
 };
 struct Command {
@@ -83,6 +84,23 @@ enum class SprKind : uint8_t {
 //   bit0 水平翻转；bit2 年长外观（白发 / 拐杖 / 微驼背）
 constexpr uint8_t SPR_FLIP_MASK = 0x01;
 constexpr uint8_t SPR_FLIP_ELDER = 0x04;
+constexpr uint8_t SPR_FLIP_LEADER = 0x08;   // 据点首领（王冠标记）
+constexpr uint8_t SPR_FLIP_STEWARD = 0x10;  // 首领任命的执事（青色徽记）
+// sprite 打包里 overlay 只有 2 bit（variant 占 6 bit）；第 3 位借用 flip 的空闲位，
+// 让 overlay 4..7（货包 / 任命 / 立项）在增量帧与关键帧都能无损往返。
+constexpr uint8_t SPR_FLIP_OVERLAY_HI = 0x20;
+[[nodiscard]] inline uint8_t packSpriteFlip(uint8_t flip, uint8_t overlay) {
+    return static_cast<uint8_t>((flip & SPR_FLIP_MASK)
+        | (flip & (SPR_FLIP_ELDER | SPR_FLIP_LEADER | SPR_FLIP_STEWARD))
+        | ((overlay & 4) ? SPR_FLIP_OVERLAY_HI : 0));
+}
+[[nodiscard]] inline uint8_t unpackSpriteFlip(uint8_t packed) {
+    return static_cast<uint8_t>(packed & ~SPR_FLIP_OVERLAY_HI);
+}
+[[nodiscard]] inline uint8_t unpackSpriteOverlay(uint8_t variantByte, uint8_t flipByte) {
+    return static_cast<uint8_t>(((variantByte >> 6) & 3)
+        | ((flipByte & SPR_FLIP_OVERLAY_HI) ? 4 : 0));
+}
 
 struct Sprite {
     float x = 0, y = 0;      // tile 坐标（浮点）
@@ -127,6 +145,7 @@ struct Frame {
     std::string coloniesJson;    // 全局大陆上的殖民地清单（降频通道）
     std::string climateJson;     // 季节/天气/商队路线（降频通道）
     std::string councilJson;     // 会议纪要 + 当前决议诊断（stats 降频通道，关键帧必带）
+    std::string planJson;        // 政体 / 首领 / 据点计划 + 政体纪要（stats 降频通道）
     int activeColony = 0;        // 当前聚焦的殖民地
     int colonyCount = 1;
     int season = 0;              // Season 枚举值
@@ -155,6 +174,11 @@ struct Frame {
     float decreeAdherence = 0;   // 遵守度 0..100（当前行为命中决议目标的人口占比）
     int decreeReason = 0;        // CouncilReason 枚举值（最近一次会议）
     int decreeVoters = 0, decreeWinnerVotes = 0;   // 最近一次会议加权票型摘要
+    // 据点政体与计划摘要（完整信息在 planJson 通道 / /api/plan）
+    int regime = 0, leader = -1, elections = 0;
+    int plan = 0;                // PlanType 枚举值
+    float planRatio = 0, planRemain = 0;
+    std::string leaderName, planName;
     float avgHappy = 0, tickMs = 0;
     int food = 0, wood = 0, stone = 0;
     bool paused = false;

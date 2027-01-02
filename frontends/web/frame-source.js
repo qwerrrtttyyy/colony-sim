@@ -196,7 +196,9 @@ export class RemoteFrameSource extends FrameSource {
         i += len; continue;
       }
       const kind = sb[i + 9], variant = sb[i + 10] & 63;
-      const overlay = (sb[i + 10] >> 6) & 3, flip = sb[i + 11];   // 位2 = 年长外观
+      // overlay 第 3 位借 flip 的 bit5（SPR_FLIP_OVERLAY_HI），与 C++ 打包对齐
+      const overlay = ((sb[i + 10] >> 6) & 3) | (sb[i + 11] & 0x20 ? 4 : 0);
+      const flip = sb[i + 11] & ~0x20;   // 位2 年长 / 位3 首领 / 位4 执事
       const id = (key & 0x80000000) ? (key & 0x7fffffff) : -1;
       this.spriteMap.set(key, [x, y, kind, variant, overlay, flip, id]);
       i += len;
@@ -255,7 +257,9 @@ export class RemoteFrameSource extends FrameSource {
       colonies: d.colonies || (prev && prev.colonies) || null,
       climate: d.climate || (prev && prev.climate) || null,
       // 会议纪要走 1Hz stats 通道（关键帧必带），非统计帧沿用上一份
-      council: d.council || (prev && prev.council) || null
+      council: d.council || (prev && prev.council) || null,
+      // 据点计划/政体走 1Hz stats 通道（关键帧必带），非统计帧沿用上一份
+      gov: d.gov || (prev && prev.gov) || null
     };
     this.since = d.seq;
     this.seq = d.seq;

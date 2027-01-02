@@ -722,12 +722,25 @@ void World::natureTick(float dt, Rng& rng, float berryRate, float treeRate) {
             if (rng.f01() < dt / 25.f * berryRate) berryRipe[i] = 1;
         }
     }
-    // 树木再生：森林空 tile 极低概率长树
+    // 树木再生：4 次按据点周边采样 + 2 次全图背景。
+    // 旧实现 6 次全图均匀撒点，命中营地附近森林空地的概率极低，
+    // 砍光后视野半径内永久无树 → 木材断供 → 建屋停摆。每次仍是 2 次 irange + 1 次 f01。
     for (int k = 0; k < 6; ++k) {
-        const int x = rng.irange(0, WORLD_W - 1), y = rng.irange(0, WORLD_H - 1);
+        int x, y;
+        if (k < 4 && !colonies.empty()) {
+            const Colony& c = colonies[static_cast<size_t>(k) % colonies.size()];
+            // 采样半径贴合居民视野（VISION_BASE=9）+ 初始聚落范围：旧值 28 格
+            // 让树长在没人看得见的地方，木材供给与感知错位，wood 长期归零。
+            const int R = static_cast<int>(COLONY_RADIUS) / 2 + 3;
+            x = std::clamp(static_cast<int>(c.center.x) + rng.irange(-R, R), 0, WORLD_W - 1);
+            y = std::clamp(static_cast<int>(c.center.y) + rng.irange(-R, R), 0, WORLD_H - 1);
+        } else {
+            x = rng.irange(0, WORLD_W - 1);
+            y = rng.irange(0, WORLD_H - 1);
+        }
         const int i = tileIdx(x, y);
         if (res[i] == 0 && building[i] == 0 && biome[i] == static_cast<uint8_t>(Biome::Forest)
-            && rng.f01() < 0.08f * treeRate) setRes(i, Res::Tree);
+            && rng.f01() < (k < 4 ? 0.45f : 0.08f) * treeRate) setRes(i, Res::Tree);
     }
 }
 

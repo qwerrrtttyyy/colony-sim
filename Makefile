@@ -1,4 +1,4 @@
-# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.1
+# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.2
 #
 #   make              原生 SDL2 前端（Termux 下为 server）
 #   make deltatest     帧差分算法回归
@@ -13,6 +13,8 @@
 #   make dump         导出离线帧快照 frame.json（回放 / 渲染回归夹具）
 #   make perfbench    浏览器前端 JS 侧帧成本基准（100fps 预算 10ms）
 #   make fpsprobe     起 100Hz 后端并验证主动推帧率达标
+#   make balance       模拟实况探针（CSV：人口/死因/库存/行为分布）
+#   make lineage       代际探针（CSV：房屋/入住/可育/年龄结构）
 #   make wasm         [备选] 整体编译到 WASM（需 emcc，含 SDL2 前端）
 #   make list         列出已注册前端插件
 # 服务端参数：--version / --allow-lan / --admin-token / --fps / --port / --seed / --agents
@@ -32,7 +34,7 @@ ifeq ($(TERMUX),1)
 endif
 # Termux 若未设 TMPDIR，$PREFIX/tmp 才是可用临时目录；最后兜底 /tmp
 TMPROOT := $(if $(TMPDIR),$(TMPDIR),$(if $(PREFIX),$(PREFIX)/tmp,/tmp))
-COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.1)
+COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.2)
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
 INCLUDES := -Iinclude
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf 2>/dev/null)
@@ -41,7 +43,7 @@ SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 SDL3_ttf 2>/dev/null)
 SDL3_LIBS := $(shell pkg-config --libs sdl3 SDL3_ttf 2>/dev/null)
 
 BUILD := build
-CORE_SRCS := src/core/World.cpp src/core/Sim.cpp src/core/Frame.cpp src/core/FrameDelta.cpp \
+CORE_SRCS := src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp \
              src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp
 SDL_SRCS := frontends/sdl/Art.cpp frontends/sdl/Render.cpp \
             frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp
@@ -55,7 +57,7 @@ NET_OBJS := $(patsubst frontends/net/%.cpp,$(BUILD)/net/%.o,$(NET_SRCS))
 DEPS := $(CORE_OBJS:.o=.d) $(SDL_OBJS:.o=.d) $(SDL3_OBJS:.o=.d) $(NET_OBJS:.o=.d)
 CORE_LIB := $(BUILD)/libcolony_core.a
 
-.PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest test dump wasm list webcheck synthcheck bench perfbench fpsprobe clean
+.PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest test dump wasm list webcheck synthcheck bench balance lineage perfbench fpsprobe clean
 
 ifeq ($(TERMUX),1)
 all: server          # 手机无 X11：默认只编后端，浏览器即前端
@@ -147,7 +149,7 @@ $(BUILD)/colony_sdl3: $(SDL3_OBJS) $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(SDL3_OBJS) $(CORE_LIB) -o $@ $(SDL3_LIBS)
 
 # 逻辑 + 帧协议 + 插件注册表回归（不依赖 SDL）
-$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc $(CORE_LIB)
+$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc tests/plan_tests.inc tests/test_paths.hpp $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
 
 test: $(BUILD)/colony_tests
@@ -211,6 +213,20 @@ $(BUILD)/colony_bench: tools/bench.cpp $(CORE_LIB)
 
 bench: $(BUILD)/colony_bench
 	./$(BUILD)/colony_bench $(BENCH_ARGS)
+
+# 用法：make balance BALANCE_ARGS="2026 800 9000 1500"
+$(BUILD)/colony_balance_probe: tools/balance_probe.cpp $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+
+balance: $(BUILD)/colony_balance_probe
+	./$(BUILD)/colony_balance_probe $(BALANCE_ARGS)
+
+# 用法：make lineage LINEAGE_ARGS="2026 800 60000 5000"
+$(BUILD)/colony_lineage_probe: tools/lineage_probe.cpp $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+
+lineage: $(BUILD)/colony_lineage_probe
+	./$(BUILD)/colony_lineage_probe $(LINEAGE_ARGS)
 
 clean:
 	rm -rf $(BUILD) $(WASM_OUT)

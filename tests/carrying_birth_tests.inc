@@ -46,7 +46,23 @@
     CHECK("超载据点拥挤度为正", big.crowdOf(0) > 0.f
           && big.cachedColonyPop(0) > big.colonyCapacity(0));
     CHECK("拥挤压力钳位在上限内", big.crowdOf(0) <= CROWD_MAX_PRESSURE + 1e-4f);
-    CHECK("疫病成为新增死因", big.stats.deathsDisease > 0);
+    // 实况改良后拥挤是慢性压力而非开局屠杀：2600 tick 内不应出现成片死亡
+    CHECK("超载不再造成开局疫病屠杀", big.stats.deaths == 0 && big.stats.deathsDisease == 0);
+    // 疫病归因仍可触发：把一名无房居民压到濒死、且避开需求/失温/过劳通道，
+    // 此时主导健康衰减应来自拥挤疫病，死亡归入 deathsDisease。
+    CHECK("拥挤疫病仍是有效死因通道", [&]{
+        Sim d; d.newWorld(2026, 900, 900);
+        for (int t = 0; t < 30; ++t) d.tick();
+        int v = -1;
+        for (int i = 0; i < d.ag.cap; ++i)
+            if (d.ag.alive[i] && d.ag.hut[i] < 0) { v = i; break; }
+        if (v < 0) return false;
+        d.ag.health[v] = 0.01f; d.ag.hunger[v] = 70.f; d.ag.thirst[v] = 20.f;
+        d.ag.fatigue[v] = 10.f;
+        const int before = d.stats.deathsDisease;
+        for (int t = 0; t < 60; ++t) d.tick();
+        return d.stats.deathsDisease > before;
+    }());
     CHECK("人口压力未触发数值修复", big.guardRepairs == 0);
     const int knownDeaths = big.stats.deathsHunger + big.stats.deathsThirst
         + big.stats.deathsAge + big.stats.deathsDisease + big.stats.deathsCold
@@ -125,4 +141,17 @@
     CHECK("载入后承载量缓存重新推导", re.colonyCapacity(0) >= baseCap
           && re.ag.birthCd.size() == static_cast<size_t>(re.ag.cap)
           && re.guardRepairs == 0);
+
+    // (e) 一屋多住护栏：入住人数可超过小屋座数、每屋不超上限、
+    //     承载量仍按「小屋座数 × 每屋加成」推导，不被入住人数放大。
+    int housed = 0;
+    std::map<int, int> load;
+    for (int i = 0; i < big.ag.cap; ++i)
+        if (big.ag.alive[i] && big.ag.hut[i] >= 0) { ++housed; ++load[big.ag.hut[i]]; }
+    CHECK("入住人数可超过小屋座数", housed > big.hutCount);
+    bool loadOk = true;
+    for (const auto& [site, n] : load) if (n > HUT_RESIDENTS) loadOk = false;
+    CHECK("每间小屋住户数不超过上限", loadOk);
+    CHECK("承载量按小屋座数而非入住人数推导",
+          big.colonyCapacity(0) == baseCap + HUT_CAPACITY_BONUS * big.hutCount);
 }

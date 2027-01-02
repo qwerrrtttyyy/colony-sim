@@ -18,7 +18,7 @@ namespace col {
 
 struct AppOptions {
     uint64_t seed = 0;
-    int agents = 800;
+    int agents = 32;
     int w = 1280, h = 760;
     bool headless = false;
     std::string frontend = "sdl";

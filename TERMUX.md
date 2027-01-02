@@ -2,7 +2,7 @@
 
 在 Android 手机的 Termux 里跑 C++ 后端，用手机浏览器作为渲染前端。不需要 root、不需要 WASM、不需要桌面环境。
 
-> **版本**：本轮重置为 `0.0.1.alpha.1`（见根目录 `VERSION` 与 `/api/health` 的 `version` 字段）。
+> **版本**：本轮升至 `0.0.1.alpha.2`（见根目录 `VERSION` 与 `/api/health` 的 `version` 字段）。
 
 > ⚠️ **不要直接在 `/storage/emulated/0/colony-sim` 里编译运行**。共享存储是 FUSE/sdcardfs 挂载且带 `noexec`：
 > `bash termux-setup.sh` 能跑、`make` 能编译，但 `make test` 执行 `./build/colony_tests` 与最后
@@ -57,7 +57,7 @@ make sdl3         # 需要 SDL3 3.4.0+ / SDL3_ttf / Termux:X11 时编原生窗�
 pkg install -y sdl2 sdl2-ttf x11-repo   # 可选，原生前端用
 make test wstest deltatest               # 回归自检
 ./build/colony_server --port 8088 --agents 400 --fps 15
-./build/colony_server --version    # 0.0.1.alpha.1
+./build/colony_server --version    # 0.0.1.alpha.2
 ```
 
 ## 做了哪些适配

@@ -27,7 +27,7 @@ inline constexpr int ELEV_PX = 6;                // 每级海拔的屏幕抬升
 inline constexpr float DAY_LEN = 150.f;          // 一天时长（模拟秒）
 inline constexpr float SIM_DT = 1.f / 30.f;      // 固定模拟步长
 inline constexpr int MAX_AGENTS = 2400;
-inline constexpr int AGENT_CAP_DEFAULT = 1200;
+inline constexpr int AGENT_CAP_DEFAULT = 32;      // 小社群：默认几十人，--agents 可覆盖到 MAX_AGENTS
 
 // ---------- 生命周期与议事（单位：模拟秒；1 天 = DAY_LEN 秒） ----------
 inline constexpr float ELDER_AGE = 10.f * DAY_LEN;       // 进入老年：白发 / 拐杖 / 步速下降
@@ -96,11 +96,13 @@ inline constexpr int COLONY_SETTLERS = 18;        // 从原殖民地迁出的居
 // 小屋提供额外居住面积，让「建屋 — 承载量 — 人口」形成反馈环。
 inline constexpr float COLONY_AREA_PER_PERSON = 12.f;
 inline constexpr int HUT_CAPACITY_BONUS = 4;        // 每间小屋 +4 人
+inline constexpr int HUT_RESIDENTS = 4;              // 每间小屋可住人数（与承载加成对齐）
+inline constexpr int HUT_ASSIGN_PERIOD = 60;         // 入住分配周期（tick，错峰低频）
 inline constexpr int MIN_COLONY_CAPACITY = 8;
 inline constexpr int LOCAL_DENSITY_RADIUS = 2;      // 5×5 = 25 格的局部面积窗口
 inline constexpr int LOCAL_DENSITY_MAX = 6;         // 窗口内最多 6 人（0.24 人/格）
 inline constexpr float CROWD_MAX_PRESSURE = 1.5f;   // 拥挤超量钳位，避免初始大人口世界瞬间崩盘
-inline constexpr float CROWD_HEALTH_DRAIN = 0.90f;  // 拥挤疫病对健康的每秒衰减
+inline constexpr float CROWD_HEALTH_DRAIN = 0.55f;  // 拥挤疫病对健康的每秒衰减（慢性压力，非开局屠杀）
 inline constexpr float CROWD_MOOD_PENALTY = 20.f;   // 拥挤对幸福目标的惩罚
 
 // ---------- 新增死亡因素 ----------
@@ -109,8 +111,8 @@ inline constexpr float EXHAUST_HEALTH_DRAIN = 0.80f;// 过劳：疲劳 > 92 且�
 inline constexpr float EXHAUST_FATIGUE = 92.f;
 
 // ---------- 生育 ----------
-inline constexpr float FERTILE_AGE_MIN = 2.f * DAY_LEN;   // 成年（模拟秒）
-inline constexpr float FERTILE_AGE_MAX = 9.f * DAY_LEN;   // 老年之前
+inline constexpr float FERTILE_AGE_MIN = 1.f * DAY_LEN;   // 成年（模拟秒）
+inline constexpr float FERTILE_AGE_MAX = ELDER_AGE;       // 老年之前（与老年起点对齐）
 inline constexpr float BIRTH_COOLDOWN = 90.f;             // 双亲生育冷却
 inline constexpr int BIRTH_FOOD_COST = 6;                 // 一次生育消耗的据点存粮
 inline constexpr float BIRTH_RISK = 0.06f;                // 难产概率（确定性哈希，不动 rng 流）
@@ -123,6 +125,31 @@ inline constexpr float CARAVAN_INTERVAL = 45.f;  // 商队派发间隔（模拟�
 inline constexpr float CARAVAN_TRIP = 60.f;      // 单程时长（模拟秒）
 inline constexpr int CARAVAN_FOOD_COST = 3;      // 每次出行的粮耗
 inline constexpr int MAX_CARAVANS = 8;
+
+// ---------- 据点政体 / 首领 / 据点计划 ----------
+enum class Regime : uint8_t { Hereditary = 0, Elective, COUNT };   // 世袭首领制 / 选举制
+const char* regimeName(Regime r);
+enum class PlanType : uint8_t {
+    None = 0, Food, Housing, Stone, Timber, Morale, COUNT
+};
+const char* planName(PlanType p);
+inline constexpr int AGENT_NAME_LEN = 24;        // 名称存档固定长度（UTF-8，含结尾 0）
+inline constexpr uint32_t AGID_MAGIC = 0x44494741; // "AGID" 身份段（名称 + 双亲）
+inline constexpr uint32_t AGID_VERSION = 2;   // v2：段头追加名册风格字段
+inline constexpr size_t AGID_REC = 4 + 4 + AGENT_NAME_LEN;  // parentA/parentB/name
+inline constexpr float PLAN_DURATION = 2.f * DAY_LEN;        // 一届据点计划任期
+inline constexpr float APPOINT_INTERVAL = 3.f * DAY_LEN;    // 首领任命执事的周期
+inline constexpr float CEREMONY_TICKS = 90;                  // 被任命 / 立项仪式时长（tick）
+inline constexpr int GOV_CEREMONY_RADIUS = 9;                // 仪式聚拢半径（tile）
+inline constexpr float STEWARD_PLAN_MUL = 1.15f;             // 执事对当前计划目标行为的加成
+inline constexpr float ELECTION_INTERVAL = 2.f * DAY_LEN;    // 选举制改选周期
+inline constexpr float PLAN_BOOST_MUL = 1.25f;               // 计划是长期倾向：温和放大，不盖过议事决议
+inline constexpr float PLAN_BOOST_ADD = 0.03f;
+inline constexpr int GOV_HISTORY_CAPACITY = 12;              // 每据点政体纪要环形上限
+// 个体名称生成器：由 (世界种子, 外观种子, id, 风格) 纯函数派生，不消费 rng 流。
+enum class NameStyle : uint8_t { Chinese = 0, Western, COUNT };
+const char* nameStyleName(NameStyle s);
+std::string makeAgentName(uint64_t seed, uint16_t look, int id, NameStyle style);
 
 enum class Season : uint8_t { Spring = 0, Summer, Autumn, Winter, COUNT };
 enum class Weather : uint8_t { Clear = 0, Rain, Snow, Fog, Storm, COUNT };

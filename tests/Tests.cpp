@@ -12,6 +12,8 @@
 #include <cstring>
 #include <tuple>
 #include <initializer_list>
+#include <map>
+#include <set>
 #include "test_paths.hpp"
 
 using namespace col;
@@ -57,7 +59,7 @@ int main() {
     }
     // 3) 大规模模拟稳定性 + 性能
     {
-        Sim s; s.newWorld(2026, 1200);
+        Sim s; s.newWorld(2026, 1200, 1200);   // 大规模稳定性护栏：显式 cap，不受默认 32 人影响
         double totalMs = 0;
         bool boundsOk = true, nanOk = true;
         std::array<bool, static_cast<size_t>(Beh::COUNT)> seen{};
@@ -364,17 +366,20 @@ int main() {
                 && std::get<5>(a) == std::get<5>(b);
         };
         // 演化基线：逐位一致仍是「改动不得悄悄改变结果」的护栏。
-        // 本轮引入单位面积容人限制、四类新死因与 Beh::Mate 生育行为，
-        // 人口与行为分布有意变化，故基线按新逻辑重新标定（两次独立运行逐位一致才写入）。
+        // 本轮按模拟实况改良效用曲线 / 疫病压力 / 房屋继承 / 资源再生 / 死因归因，
+        // 人口与行为分布有意变化，基线重新标定（两次独立运行逐位一致才写入）。
+        // 第二轮：一屋多住 / 代际反馈 / 视野内再生 / 疲劳打断，基线再次重取。
+        // 第三轮：世袭首领制 / 据点计划 / 名称生成器 / 默认 32 人，基线按新玩法重取。
+        // 第四轮：被任命 / 计划 两种仪式行为 + 精灵 overlay 高位，基线再次重取。
         CHECK("1200人×4000tick 新玩法演化确定性",
               same(fingerprint(1200, 4000),
-                   std::make_tuple(1691515418012325967ull, 265690.107445, 3796183ull, 1026, 1576, 12)));
+                   std::make_tuple(16202462051832032923ull, 308622.934212, 3390044ull, 1195, 1433, 16)));
         CHECK("800人×2000tick 新玩法演化确定性",
               same(fingerprint(800, 2000),
-                   std::make_tuple(18165398938185322085ull, 207670.673820, 3195517ull, 799, 2333, 12)));
+                   std::make_tuple(4051923931516539041ull, 196685.121078, 1076018ull, 800, 2748, 12)));
         CHECK("2400人×3000tick 新玩法演化确定性",
               same(fingerprint(2400, 3000),
-                   std::make_tuple(14360403485914447469ull, 379483.775444, 13259431ull, 1468, 1909, 9)));
+                   std::make_tuple(8070566655813370270ull, 611039.567360, 13244358ull, 2400, 1584, 13)));
     }
 
     // 13) 模型 / 衰老 / 议事：新增玩法的专项断言
@@ -772,7 +777,9 @@ int main() {
         const long long workNone = stoneWork(Decree::None);
         const long long workQuarry = stoneWork(Decree::Quarry);
         std::printf("      [决议生效对照：无决议 %lld / 优先采石 %lld 人·tick]\n", workNone, workQuarry);
-        CHECK("决议真正改变全员劳动倾向", workQuarry > workNone + 10000);
+        // 据点计划也会温和放大同一目标行为，故无决议组不再是纯基线；
+        // 决议与计划指向同一行为时不叠乘（短期共识优先），差值口径按新机制重标定。
+        CHECK("决议真正改变全员劳动倾向", workQuarry > workNone + 5000);
         CHECK("决议不越过可行性门槛（旧实现会强推不存在的资源）",
               DECREE_BOOST_ADD > 0.f && DECREE_BOOST_MUL > 1.f && DECREE_SEARCH_BONUS > 0);
 
@@ -1101,16 +1108,24 @@ int main() {
             return true;
         }());
 
+        // 可选段按「magic + 版本 + count + 记录 + CRC」顺序追加，
+        // 新增 AGID 段后 CTX 不再是最后一段：一律按 magic 定位，避免测试依赖段顺序。
+        auto ctxOffset = [](const std::vector<uint8_t>& all) -> size_t {
+            const uint8_t pat[4] = {0x43, 0x54, 0x58, 0x54};   // "CTXT" (AGCTX_MAGIC 小端)
+            auto it = std::search(all.begin(), all.end(), pat, pat + 4);
+            return it == all.end() ? all.size() : static_cast<size_t>(it - all.begin());
+        };
+
         // (c) 旧档兼容：截掉 CTX 段后按种子派生人格、记忆为零
         {
             FILE* f = std::fopen(cp.c_str(), "rb");
             std::fseek(f, 0, SEEK_END); const long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
             std::vector<uint8_t> all(static_cast<size_t>(sz));
             const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
-            const size_t cut = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC + 4;
+            const size_t cut = ctxOffset(all);   // 截掉 CTX 段及其后所有可选段
             const std::string old = testPath("colony_noctx.colony");
             FILE* g = std::fopen(old.c_str(), "wb");
-            (void)std::fwrite(all.data(), 1, all.size() - cut, g); std::fclose(g);
+            (void)std::fwrite(all.data(), 1, cut, g); std::fclose(g);
             Sim q;
             CHECK("无 CTX 段的旧档仍可载入", q.load(old.c_str()));
             bool derived = true; int nonzero = 0;
@@ -1131,10 +1146,10 @@ int main() {
             std::vector<uint8_t> all(static_cast<size_t>(sz));
             const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
             const size_t body = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC;
-            const size_t off = all.size() - body - 4;
+            const size_t off = ctxOffset(all);
             all[off + 12 + fieldOff] = value;
             const uint32_t sum = crc32(all.data() + off, body);
-            std::memcpy(all.data() + all.size() - 4, &sum, 4);
+            std::memcpy(all.data() + off + body, &sum, 4);
             const std::string p = testPath("colony_ctxbad.colony");
             FILE* g = std::fopen(p.c_str(), "wb");
             (void)std::fwrite(all.data(), 1, all.size(), g); std::fclose(g);
@@ -1151,11 +1166,11 @@ int main() {
             std::vector<uint8_t> all(static_cast<size_t>(sz));
             const size_t rd = std::fread(all.data(), 1, all.size(), f); (void)rd; std::fclose(f);
             const size_t body = 12 + static_cast<size_t>(s.ag.cap) * AGCTX_REC;
-            const size_t off = all.size() - body - 4;
+            const size_t off = ctxOffset(all);
             for (int i = 0; i < s.ag.cap; ++i)
                 all[off + 12 + static_cast<size_t>(i) * AGCTX_REC + 1] = 255; // 全员好社交
             const uint32_t sum = crc32(all.data() + off, body);
-            std::memcpy(all.data() + all.size() - 4, &sum, 4);
+            std::memcpy(all.data() + off + body, &sum, 4);
             const std::string p = testPath("colony_ctxsociable.colony");
             FILE* g = std::fopen(p.c_str(), "wb");
             (void)std::fwrite(all.data(), 1, all.size(), g); std::fclose(g);
@@ -1187,6 +1202,7 @@ int main() {
 
 #include "plugin_tests.inc"
 #include "carrying_birth_tests.inc"
+#include "plan_tests.inc"
 #include "test_paths.hpp"
     std::printf("\n%s（失败 %d 项）\n", g_fail ? "存在失败" : "全部通过", g_fail);
     return g_fail ? 1 : 0;

@@ -81,7 +81,7 @@
         App a;
         CHECK("App 以 web 前端初始化", a.init(o));
         CHECK("App 视口已 clamp", a.viewport().x0 >= 0 && a.viewport().x1 < WORLD_W);
-        CHECK("初始化后统计尚未填充", a.sim.stats.pop == 0);
+        CHECK("初始化后人口即填充", a.sim.stats.pop == 60);  // 首帧之前也要显示正确人口
         a.apply(Command{Cmd::Tick, 0, 0, 30});
         CHECK("Tick 命令推进模拟", a.sim.time > 0.9f && a.sim.stats.pop == 60);
         a.apply(Command{Cmd::Speed4});

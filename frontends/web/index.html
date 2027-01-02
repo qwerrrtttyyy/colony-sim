@@ -98,6 +98,24 @@
         </div>
       </section>
       <section class="card">
+        <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-council"/></svg>据点计划<span class="tag" id="regimeTag">世袭首领制</span></div>
+        <div class="card-body">
+          <div class="plan-title"><span id="planName">无计划</span><b id="planPct">0%</b></div>
+          <div class="plan-sub" id="planLeader">首领 —</div>
+          <div class="plan-sub" id="planGoal">目标 — → —（当前 —）</div>
+          <div class="track"><i id="planTrack" style="width:0%"></i></div>
+          <div class="mini-stats">
+            <span>任期 <b id="planRemain">0s</b></span><span>第 <b id="dynasty">0</b> 代</span>
+            <span>选举 <b id="electionCount">0</b> 次</span><span>达成 <b id="plansDone">0</b></span>
+            <span>执事 <b id="stewardName">空缺</b></span><span>任命 <b id="appointments">0</b> 次</span>
+          </div>
+          <div class="plan-actions">
+            <button class="plan-btn" data-action="regime" id="regimeBtn">改用选举制</button>
+            <button class="plan-btn" data-action="style" id="styleBtn">名册风格</button>
+          </div>
+        </div>
+      </section>
+      <section class="card">
         <div class="card-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><use href="#i-flag"/></svg>当前据点<span class="tag" id="colonyCount">1/24</span></div>
         <div class="card-body">
           <div class="colony-name"><i class="flag" id="colonyFlag"></i><span id="colonyName">—</span></div>
@@ -203,7 +221,7 @@
             </div>
           </div>
           <div class="help-note">
-            每位居民有饥饿、口渴、疲劳、健康、幸福五项需求，由效用 AI 在 15 种行为间取舍。他们有各自的出生人格与记忆：谨慎者夜间少游荡，勤勉者更常劳作，好社交者爱与邻居议事；议事与闲聊还会互相共享已知资源点。16 天为一年，四季轮转，雨雪风暴会拖慢行程、影响心情与作物生长，无屋者夜间可能失温。成年居民在有房、粮足且不拥挤时会主动生育，婴儿 0 岁起算、需长大成人；拥挤、失温、过劳与难产都是新的死因。后端开放 /api/* 只读查询接口，清单见 /api/openapi.json。
+            每位居民有各自的姓名与五项需求；据点由世袭首领（或选举产生的首领）提出可查看目标与进度的据点计划，由效用 AI 在 17 种行为间取舍（含「被任命」与「计划」两种政体仪式行为）。他们有各自的出生人格与记忆：谨慎者夜间少游荡，勤勉者更常劳作，好社交者爱与邻居议事；议事与闲聊还会互相共享已知资源点。16 天为一年，四季轮转，雨雪风暴会拖慢行程、影响心情与作物生长，无屋者夜间可能失温。成年居民在有房、粮足且不拥挤时会主动生育，婴儿 0 岁起算、需长大成人；拥挤、失温、过劳与难产都是新的死因。后端开放 /api/* 只读查询接口，清单见 /api/openapi.json。
           </div>
         </div>
         <div id="paneDebug" hidden><div id="debugGrid"></div></div>

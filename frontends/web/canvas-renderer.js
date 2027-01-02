@@ -13,7 +13,7 @@
 //   - 篝火按真实精灵位置叠加 ADD 光晕
 // ============================================================
 import { TILE_W, TILE_H, ELEV_PX, BIOME, SPR, MODELS,
-         SPR_FLIP_MASK, SPR_FLIP_ELDER, decodeB64, shade } from './palette.js';
+         SPR_FLIP_MASK, SPR_FLIP_ELDER, SPR_FLIP_LEADER, SPR_FLIP_STEWARD, decodeB64, shade } from './palette.js';
 
 export class CanvasRenderer {
   constructor(canvas, ctx) {
@@ -421,6 +421,18 @@ export class CanvasRenderer {
         else if (model.gear === 'belt') px(-bw / 2, by + bh - 2, bw, 1, shade(shirt, 0.6));
         // 年长者的拐杖
         if (elder) { px(bw / 2 + 1, by + 1, 1, -ly - 1, '#8a6238'); px(bw / 2, by, 2, 1, '#a87a4a'); }
+        // 执事：青色小徽（flip bit4，与 C++ SPR_FLIP_STEWARD 对齐）
+        if (flip & SPR_FLIP_STEWARD) {
+          px(-bw / 2 - 2, by + 2, 2, 3, '#6fd3a0');
+          px(-bw / 2 - 2, by + 2, 2, 1, '#a8f0d8');
+        }
+        // 据点首领：金色小冠（flip bit3，与 C++ SPR_FLIP_LEADER 对齐）
+        if (flip & SPR_FLIP_LEADER) {
+          px(-3, hy - 3, 6, 2, '#f0c83c');
+          px(-3, hy - 5, 2, 2, '#f0c83c');
+          px(-1, hy - 6, 2, 3, '#ffe07a');
+          px(1, hy - 5, 2, 2, '#f0c83c');
+        }
         // 商队：背上的货包 + 头顶「商」字旗标（overlay 4）
         if (overlay === 4) {
           px(bw / 2, by + 1, 4, 6, '#8a5a2b');
@@ -430,6 +442,14 @@ export class CanvasRenderer {
           ctx.fillRect(Math.round(sx + 3 * z), Math.round(sy - 27 * z), 13 * z, 9 * z);
           ctx.font = `${8 * z}px "WenQuanYi Micro Hei", sans-serif`;
           ctx.fillStyle = '#5a4020'; ctx.fillText('商', sx + 4 * z, sy - 19 * z);
+        }
+        // 政体仪式徽记：被任命（任）/ 首领立项（划），overlay 高位走 flip bit5
+        if (overlay === 5 || overlay === 6) {
+          ctx.fillStyle = overlay === 5 ? 'rgba(111,211,160,.95)' : 'rgba(240,200,60,.95)';
+          ctx.fillRect(Math.round(sx + 3 * z), Math.round(sy - 27 * z), 13 * z, 9 * z);
+          ctx.font = `${8 * z}px "WenQuanYi Micro Hei", sans-serif`;
+          ctx.fillStyle = '#2a3040';
+          ctx.fillText(overlay === 5 ? '任' : '划', sx + 4 * z, sy - 19 * z);
         }
         // 状态气泡：Zzz / 聊天 / 议事
         if (overlay === 1) { ctx.font = `${8 * z}px sans-serif`; ctx.fillStyle = '#fff'; ctx.fillText('z', sx + 3 * z, sy - 24 * z); }

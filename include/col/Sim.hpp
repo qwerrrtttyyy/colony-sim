@@ -19,7 +19,8 @@ namespace col {
 
 enum class Beh : uint8_t {
     Idle = 0, Wander, Forage, EatStock, Drink, SleepGround, SleepHut,
-    Socialize, ChopWood, GatherStone, BuildHut, Fish, Rest, Discuss, Mate, COUNT
+    Socialize, ChopWood, GatherStone, BuildHut, Fish, Rest, Discuss, Mate,
+    Appointed, Plan, COUNT
 };
 const char* behName(Beh b);
 
@@ -267,11 +268,86 @@ public:
     };
     std::deque<CouncilRecord> councilHistory;
 
+    // ---------- 据点政体：首领（世袭/选举）与可公示的据点计划 ----------
+    // 运行态：制度、首领、计划与政体纪要不写入存档（与议事状态同口径），
+    // 但个体名称与双亲关系由 AGID 段持久化，保证世袭链跨存档连续。
+    struct PlanState {
+        PlanType type = PlanType::None;
+        int target = 0;          // 明确的目标数值（粮/屋/石/木/幸福点）
+        int baseline = 0;        // 立项时的指标值
+        int progress = 0;        // 当前指标值
+        float remain = 0.f;      // 剩余任期（模拟秒）
+        float duration = 0.f;    // 本届总任期
+        int proposer = -1;       // 提出计划的首领 id
+        [[nodiscard]] float ratio() const {
+            const float d = static_cast<float>(target - baseline);
+            return d > 0.f ? clampf((progress - baseline) / d, 0.f, 1.f) : 0.f;
+        }
+    };
+    struct GovRecord {
+        float time = 0;
+        int day = 1;
+        int kind = 0;            // 0 选举 1 继位 2 计划达成 3 计划未达成 4 立项 5 制度变更 6 任命执事 7 就任仪式
+        int colony = 0;
+        int leader = -1;
+        int votes = 0, winnerVotes = 0;
+        int plan = 0;
+        int detail = 0;          // 纪要根据 kind 的附加数值（朝代 / 目标 / 完成率）
+        std::string leaderName;  // 记下当时的名字：槽位复用后纪要仍可读
+    };
+    struct ColonyGov {
+        Regime regime = Regime::Hereditary;
+        int leader = -1;
+        int dynasty = 0;         // 世系代数（含初代首领）
+        int elections = 0, successions = 0, plansDone = 0, plansFailed = 0;
+        int appointments = 0;   // 累计任命执事次数
+        int steward = -1;       // 现任执事（首领任命，参与计划推行）
+        float electionTimer = ELECTION_INTERVAL;
+        float appointTimer = APPOINT_INTERVAL;
+        // 待办仪式：由效用 AI 选中对应居民执行「被任命」/「计划」行为，不再后台直接生效
+        int ceremonyFor = -1;   // 要执行「被任命」的居民 id
+        int ceremonyKind = 0;   // 0 就任仪式（新首领） / 1 被任命为执事
+        int stewardElect = -1;  // 已选定、等待被任命的执事人选
+        bool planPending = false;  // 首领需到篝火主持立项
+        PlanState plan;
+        std::deque<GovRecord> history;
+    };
+    std::array<ColonyGov, MAX_COLONIES> gov_;
+    NameStyle nameStyle_ = NameStyle::Chinese;
+    std::vector<std::string> names_;      // 每槽位名称（AGID 段持久化）
+    std::vector<int32_t> parentA_, parentB_;  // 双亲 id（-1 无），世袭继位依据
+
+    [[nodiscard]] const std::string& agentName(int id) const;
+    [[nodiscard]] int parentOf(int id, int which) const;
+    [[nodiscard]] NameStyle nameStyle() const { return nameStyle_; }
+    void setNameStyle(NameStyle s);
+    [[nodiscard]] const ColonyGov& gov(int colonyId) const;
+    [[nodiscard]] bool isLeader(int id) const;
+    [[nodiscard]] bool isSteward(int id) const;
+    void queueCeremony(int cid, int who, int kind, int stewardElect = -1);
+    void finishCeremony(int cid, int who, int kind);
+    void finishPlan(int cid);
+    [[nodiscard]] std::string planJson() const;   // 制度 / 首领 / 计划 / 政体纪要
+    bool setRegime(int colonyId, Regime r);
+
     std::deque<std::string> log;
 
     // ---------- 全局大陆 + 殖民地 ----------
     // 与 Agents 的 SoA 列分离：新增归属不改存档代理记录长度（向后兼容）。
     std::vector<uint8_t> agColony;        // 每个槽位所属殖民地 id
+    void initGovernment(int onlyCid = -1);  // 换世界/载入/建据点后建立首领与首期计划
+    void tickGovernment(float dt);        // 推进选举计时、计划进度与达成判定
+    float govAcc_ = 0.f;                 // 政体低频通道累积秒（1s 一次）
+    // 每人每次效用评估都要读目标行为：缓存成小数组，避免访问体积较大的政体对象
+    std::array<uint8_t, MAX_COLONIES> planBeh_{};
+    uint8_t decreeTarget_ = static_cast<uint8_t>(Beh::COUNT);
+    void holdElection(int cid);
+    void succeedLeader(int cid, int dead);
+    void proposePlan(int cid);
+    void updatePlan(int cid, float dt);
+    void appendGovRecord(int cid, int kind, int leader, int votes, int winnerVotes,
+                         int plan, int detail);
+
     [[nodiscard]] int colonyOf(int id) const {
         return (id >= 0 && id < static_cast<int>(agColony.size())) ? agColony[id] : 0;
     }
@@ -390,7 +466,9 @@ public:
     bool load(const char* path);
 
     [[nodiscard]] int agentNear(Vec2 tilePos, float radius) const;
-    [[nodiscard]] int findDrinkSpot(int id, int maxR) const;
+    // urgent=true 时按求生本能放宽到 maxR（饮水是生存需求，不受个体视野/记忆限制），
+    // 普通决策仍受 visionRadius 硬上限约束。
+    [[nodiscard]] int findDrinkSpot(int id, int maxR, bool urgent = false) const;
     int hutCount = 0;
     [[nodiscard]] float dayFrac() const { return std::fmod(time, DAY_LEN) / DAY_LEN; }
     [[nodiscard]] bool night() const { const float f = dayFrac(); return f > 0.72f || f < 0.06f; }
@@ -402,6 +480,10 @@ private:
     std::array<int, MAX_COLONIES> colonyPops_{}, colonyHuts_{}, colonyCaps_{};
     std::array<float, MAX_COLONIES> colonyCrowd_{};
     std::vector<float> localCrowd_;   // 局部拥挤度缓存（每 12 tick 错峰刷新，避免每人每帧扫桶）
+    // 房屋去重位图：承载量按「小屋座数」而非「有房人数」统计，支持一屋多住。
+    std::vector<uint32_t> hutSeen_;
+    uint32_t hutSeenStamp_ = 0;
+    void assignHutResidents();   // 低频把空闲床位分配给同据点成年居民
     float councilCd_ = 0;           // 全局议事冷却（模拟秒）
     // 议事 / 社交带来的短期「已知资源点」共享加成剩余秒（运行态，独立于 SoA 列，
     // 不改存档代理记录长度；newWorld / spawn / load 时重置）。
@@ -409,6 +491,7 @@ private:
     // 个体 context：每居民一份人格与记忆，完整随档持久化（CTX 段）
     std::vector<AgentContext> ctx_;
     void rememberOutcome(int id, bool success, int goalTile);
+    [[nodiscard]] int planMetric(int cid, PlanType p) const;
     // 最小 id 优先的空闲槽堆：spawnAgent 从 O(cap) 线性扫描降为 O(log n)，
     // 且保持与原实现一致的 id 分配顺序（确定性）。
     std::priority_queue<int, std::vector<int>, std::greater<int>> freeSlots_;
@@ -421,8 +504,10 @@ private:
     void startBehavior(int id, Beh b);
     void evaluateOne(int id);
     int findHutSite(int id) const;
-    void startWalk(int id, int goalTile);
-    void killAgent(int id, const char* cause);
+    void startWalk(int id, int goalTile, bool urgent = false);
+        // selfCoroutine：调用者就是 id 自己的行为协程（难产）。此时不能销毁协程帧，
+    // 否则 co_return 写回帧会踩已释放内存；帧由 resumeTasks 在 done 后回收。
+    void killAgent(int id, const char* cause, bool selfCoroutine = false);
 
     // 行为协程
     Task behWander(int id);
@@ -438,6 +523,8 @@ private:
     Task behRest(int id);
     Task behDiscuss(int id);
     Task behMate(int id);
+    Task behAppointed(int id, int kind);   // 0 就任仪式 / 1 被任命为执事
+    Task behPlan(int id);                  // 首领主持立项
 };
 
 } // namespace col

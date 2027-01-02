@@ -33,6 +33,8 @@ const char* cmdName(Cmd c) {
         case Cmd::Tick: return "tick";
         case Cmd::FoundColony: return "found_colony";
         case Cmd::FocusColony: return "focus_colony";
+        case Cmd::SetRegime: return "set_regime";
+        case Cmd::SetNameStyle: return "set_name_style";
         default: return "none";
     }
 }
@@ -86,6 +88,12 @@ bool validateCommand(const Command& c, bool privileged) {
             break;
         case Cmd::FocusColony:
             if (c.i < 0 || c.i > MAX_COLONIES) return false;
+            break;
+        case Cmd::SetRegime:
+            if (c.i < 0 || c.i > MAX_COLONIES || c.j < 0 || c.j >= static_cast<int>(Regime::COUNT)) return false;
+            break;
+        case Cmd::SetNameStyle:
+            if (c.i < 0 || c.i >= static_cast<int>(NameStyle::COUNT)) return false;
             break;
         default: break;
     }
@@ -175,13 +183,17 @@ static void copySprites(const Sim& sim, const Viewport& vp, Frame& f) {
         const int fr = (sim.ag.pathState[i] == 2) ? (sim.ag.anim[i] / 4) & 1 : 0;
         s.variant = static_cast<uint8_t>(model * 6 + facing * 2 + fr);
         s.flip = (sim.ag.face[i] == 3 ? SPR_FLIP_MASK : 0)
-               | (sim.ag.age[i] >= ELDER_AGE ? SPR_FLIP_ELDER : 0);
+               | (sim.ag.age[i] >= ELDER_AGE ? SPR_FLIP_ELDER : 0)
+               | (sim.isLeader(i) ? SPR_FLIP_LEADER : 0)
+               | (sim.isSteward(i) ? SPR_FLIP_STEWARD : 0);
         s.shadow = true;
         s.id = i;
         const auto beh = static_cast<Beh>(sim.ag.beh[i]);
         if ((beh == Beh::SleepGround || beh == Beh::SleepHut) && (i % 3 == 0)) s.overlay = 1;
         else if (beh == Beh::Socialize && sim.ag.waitT[i] > 0.5f && (i % 2 == 0)) s.overlay = 2;
         else if (beh == Beh::Discuss && sim.ag.waitT[i] > 0.5f) s.overlay = 3;
+        else if (beh == Beh::Appointed) s.overlay = 5;   // 「任」徽记
+        else if (beh == Beh::Plan) s.overlay = 6;         // 「划」徽记
         f.sprites.push_back(s);
     });
     // 在途商队：复用居民精灵 + overlay 4（货包），沿两据点中心线性插值
@@ -336,6 +348,16 @@ void fillWorldFrame(const Sim& sim, Frame& f) {
     f.coloniesJson = sim.coloniesJson();
     f.climateJson = sim.climateJson();
     f.councilJson = sim.councilJson();
+    f.planJson = sim.planJson();
+    const auto& g = sim.gov(sim.world.activeColony);
+    f.regime = static_cast<int>(g.regime);
+    f.leader = g.leader;
+    f.leaderName = g.leader >= 0 ? sim.agentName(g.leader) : std::string();
+    f.elections = g.elections;
+    f.plan = static_cast<int>(g.plan.type);
+    f.planName = planName(g.plan.type);
+    f.planRatio = g.plan.ratio();
+    f.planRemain = g.plan.remain;
     f.activeColony = sim.world.activeColony;
     f.colonyCount = sim.world.colonyCount();
     f.season = static_cast<int>(sim.season());
@@ -379,7 +401,10 @@ void projectViewport(const Sim& sim, const Viewport& vp, Frame& f,
         const int i = selId;
         auto& v = f.selectedView;
         v.valid = true; v.id = i;
-        v.title = std::string("居民 #") + std::to_string(i) + " · " + behName(static_cast<Beh>(sim.ag.beh[i]));
+        const std::string nm = sim.agentName(i);
+        v.title = (nm.empty() ? "居民 #" + std::to_string(i) : nm)
+                + " · " + behName(static_cast<Beh>(sim.ag.beh[i]))
+                + (sim.isLeader(i) ? " · 首领" : "");
         const int tx = static_cast<int>(sim.ag.x[i]), ty = static_cast<int>(sim.ag.y[i]);
         v.subtitle = biomeName(sim.world.biomeAt(tx, ty));
         if (sim.ag.hut[i] >= 0) v.subtitle += " · 有屋";
@@ -470,6 +495,14 @@ std::string frameToJson(const Frame& f) {
     o += ",\"avgVision\":" + std::to_string(f.avgVision)
        + ",\"avgKnown\":" + std::to_string(f.avgKnown)
        + ",\"avgExperience\":" + std::to_string(f.avgExperience);
+    appendIntKV(o, ",\"regime\":", f.regime);
+    appendIntKV(o, ",\"leader\":", f.leader);
+    o += ",\"leaderName\":" + jstr(f.leaderName);
+    appendIntKV(o, ",\"elections\":", f.elections);
+    appendIntKV(o, ",\"plan\":", f.plan);
+    o += ",\"planName\":" + jstr(f.planName);
+    o += ",\"planRatio\":" + std::to_string(f.planRatio);
+    o += ",\"planRemain\":" + std::to_string(f.planRemain);
     o += ",\"happy\":" + std::to_string(f.avgHappy);
     o += ",\"tickMs\":" + std::to_string(f.tickMs);
     appendIntKV(o, ",\"food\":", f.food);
@@ -531,6 +564,7 @@ std::string frameToJson(const Frame& f) {
     o += ",\"colonies\":" + (f.coloniesJson.empty() ? "null" : f.coloniesJson);
     o += ",\"climate\":" + (f.climateJson.empty() ? "null" : f.climateJson);
     o += ",\"council\":" + (f.councilJson.empty() ? "null" : f.councilJson);
+    o += ",\"gov\":" + (f.planJson.empty() ? "null" : f.planJson);
     o += "}";
     return o;
 }
@@ -577,7 +611,7 @@ std::string packSprites(const std::vector<Sprite>& sprites) {
         u16(static_cast<uint32_t>(std::max(0.f, s.y) * 16.f + 0.5f));
         b.push_back(static_cast<uint8_t>(s.kind));
         b.push_back(static_cast<uint8_t>((s.variant & 63) | ((s.overlay & 3) << 6)));
-        b.push_back(static_cast<uint8_t>((s.flip ? SPR_FLIP_MASK : 0) | (s.flip & SPR_FLIP_ELDER)));
+        b.push_back(packSpriteFlip(s.flip, s.overlay));
         u16(static_cast<uint32_t>(s.id + 1));
     }
     return base64Encode(b.data(), b.size());
@@ -668,6 +702,14 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
         o += ",\"avgVision\":" + std::to_string(f.avgVision);
         o += ",\"avgKnown\":" + std::to_string(f.avgKnown);
         o += ",\"avgExperience\":" + std::to_string(f.avgExperience);
+        appendIntKV(o, ",\"regime\":", f.regime);
+        appendIntKV(o, ",\"leader\":", f.leader);
+        o += ",\"leaderName\":" + jstr(f.leaderName);
+        appendIntKV(o, ",\"elections\":", f.elections);
+        appendIntKV(o, ",\"plan\":", f.plan);
+        o += ",\"planName\":" + jstr(f.planName);
+        o += ",\"planRatio\":" + std::to_string(f.planRatio);
+        o += ",\"planRemain\":" + std::to_string(f.planRemain);
         o += ",\"happy\":" + std::to_string(f.avgHappy);
         o += ",\"tickMs\":" + std::to_string(f.tickMs);
         appendIntKV(o, ",\"food\":", f.food);
@@ -718,6 +760,10 @@ std::string frameToDeltaJson(const Frame& f, const DeltaFlags& flags, const Delt
     // 会议纪要走 1Hz stats 通道；关键帧强制携带，重连/resync 必带
     o += ",\"council\":";
     if ((flags.stats || kf) && !f.councilJson.empty()) o += f.councilJson;
+    else o += "null";
+    // 据点计划走 1Hz stats 通道；关键帧强制携带
+    o += ",\"gov\":";
+    if ((flags.stats || kf) && !f.planJson.empty()) o += f.planJson;
     else o += "null";
     o += "}";
     return o;

@@ -237,6 +237,17 @@ svg { display: block; }
 .track { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, .08); margin-top: 8px; overflow: hidden; }
 .track > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--teal), #a8f0d8); transition: width .4s; }
 
+/* 据点计划卡 */
+.plan-title { display: flex; align-items: baseline; justify-content: space-between; font-size: 13px; font-weight: 650; }
+.plan-title b { color: var(--teal); font-variant-numeric: tabular-nums; font-size: 12px; }
+.plan-sub { font-size: 10px; color: var(--dim); margin-top: 3px; }
+.plan-actions { display: flex; gap: 6px; margin-top: 8px; }
+.plan-btn {
+  font-size: 10px; padding: 3px 8px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--muted);
+}
+.plan-btn:hover { border-color: var(--amber); color: var(--amber); }
+
 /* 据点卡 */
 .colony-name { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
 .colony-name .flag { width: 9px; height: 9px; border-radius: 2px; background: var(--amber); box-shadow: 0 0 9px currentColor; }
@@ -487,7 +498,8 @@ kbd {
   .rail-left .clock { font-size: 13px; }
   .rail-left .day-meta, .rail-left .day-bar, .rail-left .mini-stats,
   .rail-left .track, .rail-left .colony-list, .rail-left .climate-sub,
-  .rail-left .kv, .rail-left .decree-sub { display: none; }
+  .rail-left .kv, .rail-left .decree-sub, .rail-left .plan-sub,
+  .rail-left .plan-actions { display: none; }
   .rail-left .colony-name { font-size: 11px; }
   .rail-left .decree-title { font-size: 11px; }
   .rail-left .climate-line { font-size: 11px; }

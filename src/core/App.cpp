@@ -170,6 +170,12 @@ void App::apply(const Command& c, Session* s, bool privilegedOverride) {
             }
             break;
         }
+        case Cmd::SetRegime:
+            sim.setRegime(c.i, static_cast<Regime>(c.j));
+            break;
+        case Cmd::SetNameStyle:
+            sim.setNameStyle(static_cast<NameStyle>(c.i));
+            break;
         case Cmd::FocusColony: {
             if (sim.focusColony(c.i) && s) {
                 vp.camX = sim.world.camp.x; vp.camY = sim.world.camp.y;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(colony_sim VERSION 0.0.1 LANGUAGES CXX)
-set(COLONY_VERSION_LABEL "0.0.1.alpha.1")
+set(COLONY_VERSION_LABEL "0.0.1.alpha.2")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -20,7 +20,7 @@ option(COLONY_BUILD_SERVER "构建 HTTP 后端（前后端结构）" ON)
 
 # ---------- 核心静态库：完全不依赖 SDL / 浏览器 ----------
 add_library(colony_core STATIC
-  src/core/World.cpp src/core/Sim.cpp src/core/Frame.cpp src/core/FrameDelta.cpp
+  src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp
   src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp)
 target_include_directories(colony_core PUBLIC include)
 

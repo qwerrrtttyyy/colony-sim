@@ -53,6 +53,8 @@ const REASON_NAMES = ['维持现状', '粮食短缺', '石料不足', '木材不
 const NEED_NAMES = ['饥饿', '口渴', '疲劳', '健康', '幸福'];
 const NEED_COLORS = ['#e69632', '#4696e6', '#a078dc', '#5ac85a', '#f0c83c'];
 const TRAIT_NAMES = ['谨慎', '好社交', '恋家', '勤勉'];
+const PLAN_NAMES = ['无计划', '屯粮增产', '扩建居所', '开采石料', '储备木材', '休养抚众'];
+const REGIME_NAMES = ['世袭首领制', '据点选举制'];
 
 export class GameUI {
   constructor({ onAction, onSource }) {
@@ -180,6 +182,32 @@ export class GameUI {
     setText($('elders'), fmt(m.elders));
     setText($('shared'), (frame.council && frame.council.shared) || 0);
     setText($('meetTag'), `${m.meetings ?? 0} 次`);
+
+    // 据点计划 / 政体：完整数据来自 gov 通道（1Hz），离线旧帧回退 meta 摘要
+    const gov = frame.gov || {};
+    const gl = gov.list || [];
+    const g = gl.find(c => c.id === (gov.active ?? cols.active ?? 0)) || gl[0] || null;
+    const p = (g && g.plan) || {};
+    const regime = g ? g.regime : (m.regime ?? 0);
+    setText($('regimeTag'), REGIME_NAMES[regime] || '未知制度');
+    setText($('planName'), p.name || PLAN_NAMES[m.plan ?? 0] || '无计划');
+    const pct = Math.round((p.ratio ?? m.planRatio ?? 0) * 100);
+    setText($('planPct'), `${pct}%`);
+    const ceremony = g ? (g.ceremonyKind === 1 ? '待受命' : g.ceremonyFor >= 0 ? '待就任' : '')
+                       : '';
+    const pending = g && g.planPending && !ceremony ? ' · 待立项' : '';
+    setText($('planLeader'), `首领 ${(g && g.leaderName) || m.leaderName || '空缺'} · ${p.behavior || '—'}`
+      + (ceremony ? ` · ${ceremony}` : '') + pending);
+    setText($('planGoal'), `目标 ${p.baseline ?? 0} → ${p.target ?? 0}（当前 ${p.progress ?? 0}）`);
+    setStyle($('planTrack'), 'width', `${Math.max(0, Math.min(100, pct))}%`);
+    setText($('planRemain'), `${fmt(Math.max(0, p.remain ?? m.planRemain ?? 0))}s`);
+    setText($('dynasty'), g ? g.dynasty : 0);
+    setText($('electionCount'), g ? g.elections : (m.elections ?? 0));
+    setText($('plansDone'), g ? g.plansDone : 0);
+    setText($('stewardName'), g ? (g.stewardName || '空缺') : '空缺');
+    setText($('appointments'), g ? g.appointments : 0);
+    setText($('regimeBtn'), regime === 0 ? '改用选举制' : '改回世袭制');
+    setText($('styleBtn'), `名册：${(gov.style || '中文姓名')}`);
 
     // 据点
     setText($('colonyName'), cur ? cur.name : '—');

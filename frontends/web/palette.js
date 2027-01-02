@@ -35,7 +35,7 @@ export const SHIRTS = [
 export const SKINS = ['#e8b48c', '#c68e5e', '#8d5a3a'];
 
 // flip 字节复用位（与 C++ SPR_FLIP_MASK / SPR_FLIP_ELDER 对齐）
-export const SPR_FLIP_MASK = 0x01, SPR_FLIP_ELDER = 0x04;
+export const SPR_FLIP_MASK = 0x01, SPR_FLIP_ELDER = 0x04, SPR_FLIP_LEADER = 0x08, SPR_FLIP_STEWARD = 0x10;
 
 // 8 种居民外观模型：由 agent look 派生，与核心 variant = model*6 + facing*2 + frame 对应。
 // build 决定体型，hair/hat/gear 决定发型、帽饰与随身装备；老年叠加白发 / 胡须 / 拐杖。
@@ -56,7 +56,8 @@ export const CMD = Object.freeze({
   Save: 5, Load: 6, NewWorld: 7, ZoomIn: 8, ZoomOut: 9,
   Pan: 10, PanPixels: 11, Select: 12, Follow: 13,
   ToggleHelp: 14, ToggleDebug: 15, Screenshot: 16, Escape: 17,
-  SetViewport: 18, Tick: 19, FoundColony: 20, FocusColony: 21
+  SetViewport: 18, Tick: 19, FoundColony: 20, FocusColony: 21,
+  SetRegime: 22, SetNameStyle: 23
 });
 
 export function decodeB64(str) {

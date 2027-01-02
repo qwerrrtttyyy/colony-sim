@@ -70,6 +70,27 @@ function handleAction(action, arg) {
       break;
     }
     case 'focusColony': emit({ type: CMD.FocusColony, i: arg }); break;
+    case 'regime': {
+      if (!(src && src.live)) { ui.toast('需在线帧源才能切换制度'); break; }
+      const gl = (frame && frame.gov && frame.gov.list) || [];
+      const g = gl.find(c => c.id === (frame.gov.active ?? 0)) || gl[0];
+      const next = (g && g.regime === 0) ? 1 : 0;
+      fetch('/api/regime', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                             body: JSON.stringify({ value: next }) })
+        .then(r => r.json()).then(d => ui.toast(d.ok ? `制度已切换：${d.name}` : '切换失败'))
+        .catch(() => ui.toast('切换失败'));
+      break;
+    }
+    case 'style': {
+      if (!(src && src.live)) { ui.toast('需在线帧源才能切换名册风格'); break; }
+      const cur = frame && frame.gov && frame.gov.style;
+      const next = cur === '西式名+代号' ? 0 : 1;
+      fetch('/api/names', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ style: next }) })
+        .then(r => r.json()).then(d => ui.toast(d.ok ? `名册风格：${d.name}` : '切换失败'))
+        .catch(() => ui.toast('切换失败'));
+      break;
+    }
     case 'help': showHelp = !showHelp; showDebug = showCharts = false; emit({ type: CMD.ToggleHelp }); break;
     case 'debug': showDebug = !showDebug; showHelp = showCharts = false; emit({ type: CMD.ToggleDebug }); break;
     case 'charts': showCharts = !showCharts; showHelp = showDebug = false; anim.markDirty(); break;
