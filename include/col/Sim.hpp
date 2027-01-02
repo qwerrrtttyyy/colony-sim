@@ -9,6 +9,7 @@
 //   5) C++20 协程：行为即 coroutine，co_yield 等待，无状态机爆炸
 // ============================================================
 #include <col/World.hpp>
+#include <col/Tuning.hpp>
 #include <coroutine>
 #include <queue>
 #include <deque>
@@ -228,6 +229,8 @@ public:
     bool paused = false;
     int speedMul = 1;               // 1 / 2 / 4
     int selected = -1;
+    // 热更新脚本参数（默认值等于加固前常量）；跨 newWorld / load 保留
+    TuningParams tuning;
 
     struct Stats {
         float tickMs = 0;

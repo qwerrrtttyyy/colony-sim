@@ -21,6 +21,7 @@
 #include <col/FrameDelta.hpp>
 #include <col/capi.h>
 #include <col/Version.hpp>
+#include <col/Tuning.hpp>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -47,11 +48,16 @@ using namespace col;
 namespace {
 
 volatile sig_atomic_t g_running = 1;
+volatile sig_atomic_t g_reload = 0;    // SIGHUP：请求重载热更新脚本
 void onSig(int) { g_running = 0; }
+void onHup(int) { g_reload = 1; }
 
+// 内部计时一律用 steady_clock：system_clock 被 NTP / 手动改表回拨时，
+// 会话过期、限流窗口、推帧网格都不会卡死或出现负的 uptime。
+// 对外绝对时间仍由 App 侧 frame.serverTimeMs 提供，互不影响。
 uint64_t wallMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 struct Request {
@@ -212,7 +218,7 @@ std::string openApiJson() {
         "/api/state", "/api/stats", "/api/diagnostics", "/api/decree", "/api/log",
         "/api/agents", "/api/agents/{id}", "/api/history", "/api/snapshot",
         "/api/terrain", "/api/colonies", "/api/colonies/{id}", "/api/climate",
-        "/api/plan", "/api/names", "/api/regime",
+        "/api/plan", "/api/names", "/api/regime", "/api/hotreload", "/api/reload",
         "/api/join", "/api/handshake", "/api/frame", "/api/command", "/api/admin"
     };
     std::string o = "{\"service\":\"colony-sim\",\"protocol\":\"colony/2\",";
@@ -242,9 +248,12 @@ struct Client {
 class Server {
 public:
     bool start(int port, const AppOptions& opt, const std::string& webRoot,
-               const std::string& adminToken, int fps = 30, bool allowLan = false) {
+               const std::string& adminToken, int fps = 30, bool allowLan = false,
+               const std::string& scriptPath = "scripts/tuning.js", bool nodeEngine = false) {
         webRoot_ = webRoot;
         adminToken_ = adminToken;
+        scriptPath_ = scriptPath;
+        nodeEngine_ = nodeEngine;
         // 上限 120Hz：移动端 100fps 目标需要推帧节奏跟得上渲染节拍
         // （100Hz→10ms / 120Hz→8ms，poll 5ms 超时足以保证时钟精度）
         const int clamped = std::clamp(fps, 1, 120);
@@ -283,6 +292,9 @@ public:
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             std::perror("bind"); return false;
         }
+        // 启动时读一次脚本；失败不阻断启动（沿用内置默认参数，计数留痕）。
+        scriptStamp_ = scriptMtimeMs(scriptPath_);
+        (void)reloadScript();
         if (::listen(fd_, 64) < 0) { std::perror("listen"); return false; }
         setNonBlocking(fd_);   // accept 不阻塞：一轮可把积压连接接完
         port_ = port;
@@ -310,8 +322,12 @@ public:
             std::vector<pollfd> pfds;
             pfds.push_back(pollfd{fd_, POLLIN, 0});
             for (const auto& c : clients_) pfds.push_back(pollfd{c.fd, POLLIN, 0});
-            ::poll(pfds.data(), pfds.size(), waitMs);
-
+            const int pr = ::poll(pfds.data(), pfds.size(), waitMs);
+            if (pr < 0 && errno != EINTR) {
+                // 监听 fd 异常时不空转烧 CPU，也不静默继续用坏掉的 pfds
+                std::perror("poll"); g_running = 0; break;
+            }
+            if (pfds[0].revents & (POLLERR | POLLNVAL)) { g_running = 0; break; }
             if (pfds[0].revents & POLLIN) acceptAll();
             for (size_t i = 1; i < pfds.size(); ++i)
                 if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -334,6 +350,15 @@ public:
                     nextFrameMs = ms + static_cast<uint64_t>(frameIntervalMs_);
             }
             if (ms - lastExpire_ >= 5000) { sessions_.expire(ms); lastExpire_ = ms; dropStaleClients(ms); }
+            // 热更新：SIGHUP 优先；否则按脚本参数给定的周期查 mtime。
+            if (g_reload) { g_reload = 0; scriptStamp_ = scriptMtimeMs(scriptPath_); (void)reloadScript(); }
+            else if (ms - lastScriptCheck_ >= static_cast<uint64_t>(app_.sim.tuning.scriptCheckMs)) {
+                lastScriptCheck_ = ms;
+                const uint64_t stamp = scriptMtimeMs(scriptPath_);
+                if (stamp && stamp != scriptStamp_ && stamp != failedStamp_) {
+                    scriptStamp_ = stamp; (void)reloadScript();
+                }
+            }
             flushAll();   // 续发上一轮 EAGAIN 残留的字节
         }
     }
@@ -362,8 +387,52 @@ private:
     uint64_t apiWindowMs_ = 0;
     int apiTokens_ = 240;
     uint64_t wsRejected_ = 0;       // 被协议校验拒绝的 WS 连接数（可观测性）
+    // ---------- 热更新脚本运行时 ----------
+    std::string scriptPath_, lastScriptError_;
+    bool nodeEngine_ = false;
+    uint64_t scriptStamp_ = 0, lastScriptCheck_ = 0, failedStamp_ = 0;
+    uint64_t hotReloads_ = 0, hotReloadFails_ = 0, tuningVersion_ = 0;
+    uint64_t lastReloadMs_ = 0;
+    int apiTokensPerSec_ = 240, wsOutLimit_ = 512 * 1024;
+    void applyTuning(const TuningParams& p) {
+        app_.sim.tuning = p;
+        app_.sim.pf.budgetPerTick = p.pathBudgetPerTick;
+        app_.sim.pf.queueLimit = p.pathQueueLimit;
+        apiTokensPerSec_ = p.apiTokensPerSec;
+        wsOutLimit_ = p.wsOutQueueLimit;
+    }
+    // 原子替换：先解析到候选，全部校验通过才写入模拟；失败保留上一版。
+    bool reloadScript() {
+        TuningParams cand;
+        std::string err;
+        const bool ok = nodeEngine_
+            ? runNodeTuning(scriptPath_, cand, err)
+            : loadTuningFile(scriptPath_, cand, err);
+        if (!ok) {
+            ++hotReloadFails_; lastScriptError_ = err;
+            // 同一版本脚本只自动重试一次：挂死脚本/坏脚本不会每个检查周期
+            // 都占用一次执行超时，拖慢模拟时钟。SIGHUP 与 /api/reload 仍可显式重试。
+            failedStamp_ = scriptStamp_;
+            return false;
+        }
+        applyTuning(cand); failedStamp_ = 0;
+        ++hotReloads_; ++tuningVersion_; lastScriptError_.clear();
+        lastReloadMs_ = wallMs();
+        return true;
+    }
+    [[nodiscard]] std::string hotReloadJson() const {
+        std::string o = "{\"engine\":" + jesc(nodeEngine_ ? "node" : "builtin")
+            + ",\"path\":" + jesc(scriptPath_)
+            + ",\"version\":" + std::to_string(tuningVersion_)
+            + ",\"reloads\":" + std::to_string(hotReloads_)
+            + ",\"fails\":" + std::to_string(hotReloadFails_)
+            + ",\"lastError\":" + jesc(lastScriptError_)
+            + ",\"mtimeMs\":" + std::to_string(scriptStamp_)
+            + ",\"params\":" + app_.sim.tuning.json() + "}";
+        return o;
+    }
     bool apiRateOk(uint64_t ms) {
-        if (ms - apiWindowMs_ >= 1000) { apiWindowMs_ = ms; apiTokens_ = 240; }
+        if (ms - apiWindowMs_ >= 1000) { apiWindowMs_ = ms; apiTokens_ = apiTokensPerSec_; }
         if (apiTokens_ <= 0) return false;
         --apiTokens_;
         return true;
@@ -428,13 +497,18 @@ private:
             // 排空已声明的请求体再回 413：直接 close 时接收缓冲仍有未读字节，
             // 内核会发 RST，客户端看到 write ECONNRESET 而非干净的 413。
             // 丢弃式读取不进 raw，内存不随 body 增长；带次数上限防慢速拖死。
-            size_t left = needBody - (raw.size() > headerEnd ? raw.size() - headerEnd : 0);
+            const size_t have = raw.size() > headerEnd ? raw.size() - headerEnd : 0;
+            // 客户端多发时 have 可能 > needBody：无符号减法会下溢成天文数字，
+            // 让丢弃循环空转到次数上限。这里显式夹到 0。
+            size_t left = have < needBody ? needBody - have : 0;
+            constexpr size_t DRAIN_LIMIT = 256ull * 8192;   // 2 MiB 总排空预算
             char sink[8192];
-            for (int k = 0; k < 256 && left > 0; ++k) {
-                const size_t want = left < sizeof(sink) ? left : sizeof(sink);
+            size_t drained = 0;
+            for (int k = 0; k < 256 && left > 0 && drained < DRAIN_LIMIT; ++k) {
+                const size_t want = std::min<size_t>({left, sizeof(sink), DRAIN_LIMIT - drained});
                 const ssize_t n = ::recv(c, sink, want, 0);
                 if (n <= 0) break;
-                left -= static_cast<size_t>(n);
+                left -= static_cast<size_t>(n); drained += static_cast<size_t>(n);
             }
             Response big; big.code = 413; big.body = "{\"error\":\"body too large\"}";
             sendResponse(c, big); ::close(c); return;
@@ -614,7 +688,7 @@ private:
         // 用每连接有界发送队列保存未发完的字节，下一轮 POLL 周期续发；
         // 队列超上限说明客户端太慢，直接断开（前端 2 秒自动重连，好过静默假死）。
         const std::string frame = colony_ws::encode(colony_ws::Text, json);
-        if (c->outBuf.size() - c->outOff + frame.size() > 512 * 1024) { closeClient(c->fd); return; }
+        if (c->outBuf.size() - c->outOff + frame.size() > static_cast<size_t>(wsOutLimit_)) { closeClient(c->fd); return; }
         if (c->outOff > 0 && c->outOff == c->outBuf.size()) { c->outBuf.clear(); c->outOff = 0; }
         else if (c->outOff > 64 * 1024) { c->outBuf.erase(0, c->outOff); c->outOff = 0; }
         c->outBuf += frame;
@@ -780,6 +854,8 @@ private:
                  + ",\"historyCapacity\":" + std::to_string(GOV_HISTORY_CAPACITY)
                  + "},\"names\":{\"defaultStyle\":0,\"styles\":[\"中文姓名\",\"西式名+代号\"]"
                  + ",\"recordSize\":" + std::to_string(AGID_REC) + "}}";
+            cfg.pop_back();   // 去掉根闭合，追加当前热更新参数
+            cfg += ",\"tuning\":" + app_.sim.tuning.json() + "}";
             res.body = cfg; return res;
         }
         if (path == "/api/commands") {
@@ -858,7 +934,9 @@ private:
                 "\"pathQueue\":%zu,\"expansions\":%lld,\"fps\":%d,"
                 "\"sessions\":%zu,\"wsClients\":%zu,\"uptimeMs\":%llu,"
                 "\"historySamples\":%zu,\"historyCapacity\":%d,\"repairs\":%llu,"
-                "\"coroutineExceptions\":%llu,\"wsRejected\":%llu,\"terrainRevision\":%llu}",
+                "\"coroutineExceptions\":%llu,\"wsRejected\":%llu,"
+                "\"hotReloads\":%llu,\"hotReloadFails\":%llu,\"tuningVersion\":%llu,"
+                "\"terrainRevision\":%llu}",
                 static_cast<unsigned long long>(app_.tickCount()),
                 static_cast<unsigned long long>(seq_), s.stats.tickMs, s.stats.evals,
                 s.pf.queue.size(), static_cast<long long>(s.pf.expansions),
@@ -868,6 +946,9 @@ private:
                 static_cast<unsigned long long>(s.guardRepairs),
                 static_cast<unsigned long long>(coroutineExceptions()),
                 static_cast<unsigned long long>(wsRejected_),
+                static_cast<unsigned long long>(hotReloads_),
+                static_cast<unsigned long long>(hotReloadFails_),
+                static_cast<unsigned long long>(tuningVersion_),
                 static_cast<unsigned long long>(app_.terrainRevision()));
             res.body = b; return res;
         }
@@ -876,6 +957,9 @@ private:
             std::string o = "{\"healthy\":true,";
             kv(o, "repairs", s.guardRepairs, true);
             kv(o, "coroutineExceptions", coroutineExceptions());
+            kv(o, "hotReloads", hotReloads_);
+            kv(o, "hotReloadFails", hotReloadFails_);
+            kv(o, "tuningVersion", tuningVersion_);
             kv(o, "pop", s.stats.pop);
             kv(o, "cap", s.ag.cap);
             kv(o, "freeSlots", s.freeSlotCount());
@@ -935,6 +1019,25 @@ private:
         }
         if (path == "/api/plan") {
             res.body = app_.sim.planJson(); return res;
+        }
+        if (path == "/api/hotreload") {
+            res.body = hotReloadJson(); return res;
+        }
+        if (path == "/api/reload" && req.method == "POST") {
+            if (!adminToken_.empty() && req.adminToken != adminToken_) {
+                res.code = 403; res.body = "{\"ok\":false,\"error\":\"forbidden\"}"; return res;
+            }
+            if (ms - lastReloadMs_ < 200) {
+                res.code = 429; res.body = "{\"ok\":false,\"error\":\"too frequent\"}"; return res;
+            }
+            scriptStamp_ = scriptMtimeMs(scriptPath_);
+            const bool ok = reloadScript();
+            lastReloadMs_ = ms;
+            res.code = ok ? 200 : 500;
+            res.body = std::string("{\"ok\":") + (ok ? "true" : "false")
+                + ",\"error\":" + jesc(lastScriptError_)
+                + ",\"state\":" + hotReloadJson() + "}";
+            return res;
         }
         if (path == "/api/names" && req.method == "POST") {
             const int style = jsonInt(req.body, "style", -1);
@@ -1267,6 +1370,8 @@ int main(int argc, char** argv) {
     bool allowLan = false;
     AppOptions opt;
     std::string webRoot = "frontends/web", adminToken;
+    std::string scriptPath = "scripts/tuning.js";
+    bool nodeEngine = false;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (!std::strcmp(argv[i], "--port")) port = std::atoi(next());
@@ -1278,17 +1383,21 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--load")) opt.loadPath = next();
         else if (!std::strcmp(argv[i], "--fps")) fps = std::atoi(next());
         else if (!std::strcmp(argv[i], "--allow-lan")) allowLan = true;
+        else if (!std::strcmp(argv[i], "--script")) scriptPath = next();
+        else if (!std::strcmp(argv[i], "--script-engine"))
+            nodeEngine = !std::strcmp(next(), "node");
         else if (!std::strcmp(argv[i], "--version")) {
             std::printf("colony_server %s (协议 colony/2)\n", COLONY_VERSION); return 0;
         }
     }
     std::signal(SIGINT, onSig);
     std::signal(SIGTERM, onSig);
+    std::signal(SIGHUP, onHup);   // 热更新脚本：kill -HUP <pid> 立即重载
     // 客户端提前断开时，阻塞 socket 上的 send 会触发 SIGPIPE，默认动作直接结束进程。
     // 单线程服务端不能被单个连接的关闭牵连；写路径统一按 EPIPE 处理。
     std::signal(SIGPIPE, SIG_IGN);
     Server s;
-    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan)) return 1;
+    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan, scriptPath, nodeEngine)) return 1;
     s.run();
     s.stop();
     return 0;

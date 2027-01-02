@@ -366,7 +366,7 @@ void PathFinder::process(const World& w, Agents& ag) {
 // ---------- Sim 基础 ----------
 void Sim::addLog(const std::string& s) {
     log.push_back("[" + std::to_string(day) + "天 " + clockStr() + "] " + s);
-    while (log.size() > 12) log.pop_front();   // 生育/死因日志增多后仍留得住商队等低频事件
+    while (log.size() > static_cast<size_t>(std::max(1, tuning.logCapacity))) log.pop_front();   // 生育/死因日志增多后仍留得住商队等低频事件
 }
 
 const char* Sim::clockStr() const {
@@ -1114,7 +1114,7 @@ void Sim::evaluateAgents(float dt) {
         if (!ag.alive[i]) continue;
         ag.evalT[i] -= dt;
         if (ag.evalT[i] > 0) continue;
-        ag.evalT[i] = 0.45f + (i % 7) * 0.04f;   // 错峰重估
+        ag.evalT[i] = tuning.aiEvalInterval + (i % 7) * tuning.aiEvalStagger;   // 错峰重估（可热更新）
         // 正在执行动作（等待 > 0.3s）时不打断，紧急情形已在 updateNeeds 处理
         if (!ag.task[i].done() && ag.waitT[i] > 0.3f) continue;
         evaluateOne(i);
@@ -2456,6 +2456,9 @@ void Sim::tick() {
     }
 
     decreeTarget_ = static_cast<uint8_t>(decreeBehavior(decree.type));
+    // 每 tick 从热更新参数同步寻路预算（核心自治，不依赖服务层调用顺序）
+    pf.budgetPerTick = tuning.pathBudgetPerTick;
+    pf.queueLimit = tuning.pathQueueLimit;
     // 守卫必须在空间哈希之前：坏坐标一旦先进入 rebuild 的桶计数，
     // float→int 转换本身就是 UB，钳制也就来不及了。
     guardState();          // 先兜住历史/存档带入的异常值

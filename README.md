@@ -1,4 +1,4 @@
-# 殖民地模拟 · v0.0.1.alpha.3 · Colony Sim
+# 殖民地模拟 · v0.0.1.alpha.4 · Colony Sim
 
 一个用 **C++20 + SDL2/SDL3** 编写的 2.5D 等距像素风殖民地模拟游戏。
 程序化生成地形与自然资源，支持世界存档；默认 32 人的小社群由**效用 AI + C++20 协程**驱动（可配置至 2400），
@@ -25,7 +25,7 @@
 - **时间天数与统计图**：日历卡显示第几天 / 时刻 / 昼夜阶段 / 累计天数与进度条；核心侧 180 点环形历史采样，`G` / `F2` 打开人口、库存、幸福、行为分布四格统计图抽屉。
 - **统一动画调度**：单一 rAF 节拍 + 帧预算 + 精灵帧间插值 + 全局相位，静止时不空转重绘；`animation.js` 与核心 `animPhase` 同源。
 - **数值守卫与容量防护**：每 tick 自检 NaN / 越界 / 非法枚举并计数（正常恒 0），HTTP 请求体与 WS 消息有硬上限，只读 API 令牌桶限流。
-- **稳定性加固（alpha.3）**：SIGPIPE 免疫、响应循环发送、慢连接与连接风暴有预算、WS 协议边界严格化、协程异常不再终止进程、坐标取整与寻路链校验；`/api/stats` 新增 `wsRejected` / `coroutineExceptions` 观测。
+- **稳定性加固（alpha.4）**：SIGPIPE 免疫、响应循环发送、慢连接与连接风暴有预算、WS 协议边界严格化、协程异常不再终止进程、坐标取整与寻路链校验；`/api/stats` 新增 `wsRejected` / `coroutineExceptions` 观测。
 - **据点政体与计划**：默认**世袭首领制**（首领去世由直系成年子女继位，无子嗣则推定继承），可切换**据点选举制**（加权投票、周期改选、票型入纪要）；首领每 3 天**任命一名执事**（执事带头推行当前计划），由「被任命」行为完成仪式；首领提出有明确指标、目标、进度与任期的**据点计划**（由「计划」行为立项，而非后台直接生成），HUD 卡片、`gov` 帧通道与 `/api/plan` 全程可查；短期议事决议优先于长期计划，不叠乘。
 - **个体名称生成器**：中文姓名（姓+单/双字名）与西式名+代号两种风格，纯哈希派生、不消费随机流；名称与双亲由 AGID 存档段持久化，检视卡与 `/api/names` 可直接看到名册；`POST /api/names` 切换风格。
 - **开放 API**：`/api/openapi.json` 自描述清单，另有 `version` / `config` / `commands` / `state` / `stats` / `diagnostics` / `decree` / `log` / `history` / `agents` / `agents/{id}` / `snapshot` / `plan` / `names` 只读端点，以及 `POST /api/regime`。
@@ -512,7 +512,7 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 
 ---
 
-## v0.0.1.alpha.3 · 稳定性加固
+## v0.0.1.alpha.4 · 稳定性加固
 
 - **服务层**：忽略 SIGPIPE；HTTP 头/正文循环发送（`MSG_NOSIGNAL`）；监听 fd 非阻塞 + 每轮限量接入 8 个；慢连接收包预算 120ms×16 收紧为 25ms×8；`Content-Length` 只在头部区域大小写不敏感解析；超大请求体排空后回 413（不再 RST）；静态文件 8 MiB 上限；所有 `/api/*` 统一进令牌桶。
 - **协议层**：拒绝保留 opcode、未 mask 帧、控制帧扩展长度与超 125 字节控制帧、64 位长度最高位置位；`parse` 支持 `offset`/`eraseConsumed`，读缓冲一次 recv 批量解帧、末尾统一擦除（消除 O(n²) 拷贝）；显式 `fragActive` 分片状态机拒绝孤儿续帧与嵌套分片。
@@ -520,4 +520,16 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 - **可观测**：`/api/stats` 与 `/api/diagnostics` 新增 `wsRejected`、`coroutineExceptions`（正常恒 0）。
 
 全套回归 650 项 PASS / 0 FAIL（含新增 8 项 WS 协议边界用例）；ASan/UBSan 下 402 项 PASS，无内存错误与未定义行为；同种子长程指纹、帧差分 120 帧零漂移、存档往返一致性均保持通过。
-详见 `发布说明-v0.0.1.alpha.3.md`。
+详见 `发布说明-v0.0.1.alpha.4.md`。
+
+---
+
+## v0.0.1.alpha.4 · 继续加固 + 热更新脚本（JS）
+
+- **继续加固**：内部计时改用 `steady_clock`（NTP/改表回拨不再卡住会话过期、限流窗口与推帧网格）；413 排空加下溢保护与 2 MiB 总预算；`poll` 异常与 `EINTR` 显式处理；监听 fd `POLLERR`/`POLLNVAL` 直接收敛退出；热更新连续失败退避，坏脚本/挂死脚本不反复拖慢模拟时钟。
+- **热更新脚本**：`scripts/tuning.js` 一份文件两种引擎——默认零依赖内置 JS 对象字面量解析（白名单 8 个字段、硬范围、重复 key/夹带语句/超大输入拒绝、失败保留上一版），`--script-engine node` 时 fork/exec 真实执行 JS 并取 stdout JSON（1.5s 超时、64 KiB 输出上限、SIGKILL 回收）。触发方式：每秒 mtime 检查 / `kill -HUP <pid>` / `POST /api/reload`。
+- **参数生效**：`aiEvalInterval`、`aiEvalStagger`、`pathBudgetPerTick`、`pathQueueLimit`、`logCapacity`、`apiTokensPerSec`、`wsOutQueueLimit`、`scriptCheckMs` 由 `TuningParams` 统一进入模拟与服务层；默认值逐项等于加固前常量，确定性指纹不漂移。
+- **可观测**：新增 `/api/hotreload`、`POST /api/reload`，`/api/config` 带 `tuning` 段，`/api/stats` 与 `/api/diagnostics` 增加 `hotReloads` / `hotReloadFails` / `tuningVersion`。
+- **回归**：新增 `make tuningtest` 24 项（解析、回滚语义、Node 引擎、挂死超时、坏输出）；全套 698 项 PASS / 0 FAIL。
+
+详见 `发布说明-v0.0.1.alpha.4.md`。

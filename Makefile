@@ -1,4 +1,4 @@
-# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.3
+# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.4
 #
 #   make              原生 SDL2 前端（Termux 下为 server）
 #   make deltatest     帧差分算法回归
@@ -18,6 +18,8 @@
 #   make wasm         [备选] 整体编译到 WASM（需 emcc，含 SDL2 前端）
 #   make list         列出已注册前端插件
 # 服务端参数：--version / --allow-lan / --admin-token / --fps / --port / --seed / --agents
+#              --script <path> / --script-engine node（热更新脚本）
+#   make tuningtest  热更新脚本运行时回归（解析/回滚/Node 引擎/超时）
 # ---------- Termux / Android 适配 ----------
 # Termux 无显示服务，默认构建 HTTP+WebSocket 后端；工具链用 clang++。
 TERMUX := $(shell if [ -n "$$TERMUX_VERSION" ] || uname -o 2>/dev/null | grep -qi android; then echo 1; else echo 0; fi)
@@ -34,7 +36,7 @@ ifeq ($(TERMUX),1)
 endif
 # Termux 若未设 TMPDIR，$PREFIX/tmp 才是可用临时目录；最后兜底 /tmp
 TMPROOT := $(if $(TMPDIR),$(TMPDIR),$(if $(PREFIX),$(PREFIX)/tmp,/tmp))
-COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.3)
+COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.4)
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
 INCLUDES := -Iinclude
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf 2>/dev/null)
@@ -44,7 +46,7 @@ SDL3_LIBS := $(shell pkg-config --libs sdl3 SDL3_ttf 2>/dev/null)
 
 BUILD := build
 CORE_SRCS := src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp \
-             src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp
+             src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp src/core/Tuning.cpp
 SDL_SRCS := frontends/sdl/Art.cpp frontends/sdl/Render.cpp \
             frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp
 CORE_OBJS := $(patsubst src/core/%.cpp,$(BUILD)/core/%.o,$(CORE_SRCS))
@@ -57,7 +59,7 @@ NET_OBJS := $(patsubst frontends/net/%.cpp,$(BUILD)/net/%.o,$(NET_SRCS))
 DEPS := $(CORE_OBJS:.o=.d) $(SDL_OBJS:.o=.d) $(SDL3_OBJS:.o=.d) $(NET_OBJS:.o=.d)
 CORE_LIB := $(BUILD)/libcolony_core.a
 
-.PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest test dump wasm list webcheck synthcheck bench balance lineage perfbench fpsprobe clean
+.PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest tuningtest test dump wasm list webcheck synthcheck bench balance lineage perfbench fpsprobe clean
 
 ifeq ($(TERMUX),1)
 all: server          # 手机无 X11：默认只编后端，浏览器即前端
@@ -148,12 +150,20 @@ sdl3: $(BUILD)/colony_sdl3
 $(BUILD)/colony_sdl3: $(SDL3_OBJS) $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(SDL3_OBJS) $(CORE_LIB) -o $@ $(SDL3_LIBS)
 
+# 热更新脚本运行时回归（无 SDL / 无 socket，可选 Node 引擎）
+$(BUILD)/tuning_test: tests/tuning_test.cpp $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+
+tuningtest: $(BUILD)/tuning_test
+	./$(BUILD)/tuning_test
+
 # 逻辑 + 帧协议 + 插件注册表回归（不依赖 SDL）
 $(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc tests/plan_tests.inc tests/test_paths.hpp $(CORE_LIB)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
 
-test: $(BUILD)/colony_tests
+test: $(BUILD)/colony_tests $(BUILD)/tuning_test
 	./$(BUILD)/colony_tests
+	./$(BUILD)/tuning_test
 
 # 帧快照导出：离线回放 / 渲染回归夹具
 $(BUILD)/colony_dump: tools/dump_frame.cpp $(CORE_LIB)

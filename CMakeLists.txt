@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(colony_sim VERSION 0.0.1 LANGUAGES CXX)
-set(COLONY_VERSION_LABEL "0.0.1.alpha.3")
+set(COLONY_VERSION_LABEL "0.0.1.alpha.4")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -21,7 +21,7 @@ option(COLONY_BUILD_SERVER "构建 HTTP 后端（前后端结构）" ON)
 # ---------- 核心静态库：完全不依赖 SDL / 浏览器 ----------
 add_library(colony_core STATIC
   src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp
-  src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp)
+  src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp src/core/Tuning.cpp)
 target_include_directories(colony_core PUBLIC include)
 
 # ---------- 原生 SDL2 前端 ----------
@@ -54,10 +54,13 @@ if(COLONY_BUILD_TESTS)
   add_executable(colony_ws_protocol_test tests/ws_protocol.cpp)
   add_executable(colony_delta_protocol_test tests/delta_protocol.cpp)
   target_link_libraries(colony_delta_protocol_test PRIVATE colony_core)
+  add_executable(colony_tuning_test tests/tuning_test.cpp)
+  target_link_libraries(colony_tuning_test PRIVATE colony_core)
   enable_testing()
   add_test(NAME logic_and_protocol COMMAND colony_tests)
   add_test(NAME ws_protocol COMMAND colony_ws_protocol_test)
   add_test(NAME frame_delta COMMAND colony_delta_protocol_test)
+  add_test(NAME tuning_runtime COMMAND colony_tuning_test)
 endif()
 
 if(COLONY_BUILD_DUMP)
