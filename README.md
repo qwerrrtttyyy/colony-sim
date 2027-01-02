@@ -1,4 +1,4 @@
-# 殖民地模拟 · v0.0.1.alpha.4 · Colony Sim
+# 殖民地模拟 · v0.0.1.alpha.5 · Colony Sim
 
 一个用 **C++20 + SDL2/SDL3** 编写的 2.5D 等距像素风殖民地模拟游戏。
 程序化生成地形与自然资源，支持世界存档；默认 32 人的小社群由**效用 AI + C++20 协程**驱动（可配置至 2400），
@@ -25,7 +25,8 @@
 - **时间天数与统计图**：日历卡显示第几天 / 时刻 / 昼夜阶段 / 累计天数与进度条；核心侧 180 点环形历史采样，`G` / `F2` 打开人口、库存、幸福、行为分布四格统计图抽屉。
 - **统一动画调度**：单一 rAF 节拍 + 帧预算 + 精灵帧间插值 + 全局相位，静止时不空转重绘；`animation.js` 与核心 `animPhase` 同源。
 - **数值守卫与容量防护**：每 tick 自检 NaN / 越界 / 非法枚举并计数（正常恒 0），HTTP 请求体与 WS 消息有硬上限，只读 API 令牌桶限流。
-- **稳定性加固（alpha.4）**：SIGPIPE 免疫、响应循环发送、慢连接与连接风暴有预算、WS 协议边界严格化、协程异常不再终止进程、坐标取整与寻路链校验；`/api/stats` 新增 `wsRejected` / `coroutineExceptions` 观测。
+- **热更新脚本（alpha.5）**：默认内嵌 Lua 5.4.6 进程内沙箱，引擎实际链接增量 189K，小于游戏本体 532K；`scripts/tuning.lua` 免重启调参，mtime 自动检测 / `SIGHUP` / `POST /api/reload` 三种触发；白名单 + 硬范围 + 原子替换 + 失败回滚，指令数与内存双上限，`/api/hotreload` 与统计接口可观测。
+- **稳定性加固（alpha.3）**：SIGPIPE 免疫、响应循环发送、慢连接与连接风暴有预算、WS 协议边界严格化、协程异常不再终止进程、坐标取整与寻路链校验；`/api/stats` 新增 `wsRejected` / `coroutineExceptions` 观测。
 - **据点政体与计划**：默认**世袭首领制**（首领去世由直系成年子女继位，无子嗣则推定继承），可切换**据点选举制**（加权投票、周期改选、票型入纪要）；首领每 3 天**任命一名执事**（执事带头推行当前计划），由「被任命」行为完成仪式；首领提出有明确指标、目标、进度与任期的**据点计划**（由「计划」行为立项，而非后台直接生成），HUD 卡片、`gov` 帧通道与 `/api/plan` 全程可查；短期议事决议优先于长期计划，不叠乘。
 - **个体名称生成器**：中文姓名（姓+单/双字名）与西式名+代号两种风格，纯哈希派生、不消费随机流；名称与双亲由 AGID 存档段持久化，检视卡与 `/api/names` 可直接看到名册；`POST /api/names` 切换风格。
 - **开放 API**：`/api/openapi.json` 自描述清单，另有 `version` / `config` / `commands` / `state` / `stats` / `diagnostics` / `decree` / `log` / `history` / `agents` / `agents/{id}` / `snapshot` / `plan` / `names` 只读端点，以及 `POST /api/regime`。
@@ -512,7 +513,7 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 
 ---
 
-## v0.0.1.alpha.4 · 稳定性加固
+## v0.0.1.alpha.3 · 稳定性加固
 
 - **服务层**：忽略 SIGPIPE；HTTP 头/正文循环发送（`MSG_NOSIGNAL`）；监听 fd 非阻塞 + 每轮限量接入 8 个；慢连接收包预算 120ms×16 收紧为 25ms×8；`Content-Length` 只在头部区域大小写不敏感解析；超大请求体排空后回 413（不再 RST）；静态文件 8 MiB 上限；所有 `/api/*` 统一进令牌桶。
 - **协议层**：拒绝保留 opcode、未 mask 帧、控制帧扩展长度与超 125 字节控制帧、64 位长度最高位置位；`parse` 支持 `offset`/`eraseConsumed`，读缓冲一次 recv 批量解帧、末尾统一擦除（消除 O(n²) 拷贝）；显式 `fragActive` 分片状态机拒绝孤儿续帧与嵌套分片。
@@ -520,7 +521,7 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 - **可观测**：`/api/stats` 与 `/api/diagnostics` 新增 `wsRejected`、`coroutineExceptions`（正常恒 0）。
 
 全套回归 650 项 PASS / 0 FAIL（含新增 8 项 WS 协议边界用例）；ASan/UBSan 下 402 项 PASS，无内存错误与未定义行为；同种子长程指纹、帧差分 120 帧零漂移、存档往返一致性均保持通过。
-详见 `发布说明-v0.0.1.alpha.4.md`。
+详见 `发布说明-v0.0.1.alpha.3.md`。
 
 ---
 
@@ -533,3 +534,18 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 - **回归**：新增 `make tuningtest` 24 项（解析、回滚语义、Node 引擎、挂死超时、坏输出）；全套 698 项 PASS / 0 FAIL。
 
 详见 `发布说明-v0.0.1.alpha.4.md`。
+
+---
+
+## v0.0.1.alpha.5 · 内嵌 Lua 沙箱（修正引擎选型）
+
+- **选型纠偏**：实测游戏本体 `.text` 532K，Node 二进制 121M（约 206 倍），QuickJS 0.8.0 `.text` 962K（1.8 倍），完整 Lua 5.4.6 `.text` 229K（43%）；vendor 裁剪后 `.text` 175K，实际链接增量仅 189K。JS 路线要么依赖巨型外部运行时、要么引擎比游戏大；改用 **Lua 进程内沙箱**，是唯一「引擎比游戏小」且能真实执行脚本的方案。
+- **vendor 最小化**：`third_party/lua/` 只保留 VM/编译器/状态机、辅助库与 `base`/`math`/`table` 三个安全库；不含 CLI、`luaL_openlibs`、`io`/`os`/`package`/`debug`/`coroutine`、测试与文档。MIT 授权。
+- **沙箱约束**：`base` 里 `load`/`loadfile`/`dofile`/`require`/`print`/`setmetatable` 等置 nil；自定义 allocator 限 4 MiB；`LUA_MASKCOUNT` 指令 hook 限 20 万条，死循环在 VM 内毫秒级中断（实测 38ms，Node 模式需 1.5s 超时 + SIGKILL）；每次重载新建/销毁 state，无跨次残留。
+- **校验统一**：Lua 表序列化成 `key: value` 文本后仍交给 `parseTuningText` 的白名单 + 硬范围 + 原子替换，不另开一套规则。
+- **引擎开关**：`--script-engine lua`（默认）/ `builtin`（零依赖 JS 子集解析）/ `node`（外部可选，明确 121M 体积代价）；默认脚本改为 `scripts/tuning.lua`，`scripts/tuning.js` 保留为 builtin/node 示例。
+- **构建**：`Makefile` 与 `CMakeLists.txt` 增加 `colony_lua` 静态库（C99）与 `src/core/LuaTuning.cpp`；`CMake` 项目语言加 `C`。
+
+实测：Lua 计算动态参数热生效、`os/io/require` 全不可见、死循环 38ms 中断、超范围回滚、服务端持续健康。新增 16 项 Lua 沙箱回归，全套 730 项 PASS / 0 FAIL。
+
+详见 `发布说明-v0.0.1.alpha.5.md`。

@@ -1,4 +1,4 @@
-# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.4
+# 殖民地模拟 · C++20 核心库 + 可插拔前端 · v0.0.1.alpha.5
 #
 #   make              原生 SDL2 前端（Termux 下为 server）
 #   make deltatest     帧差分算法回归
@@ -18,8 +18,10 @@
 #   make wasm         [备选] 整体编译到 WASM（需 emcc，含 SDL2 前端）
 #   make list         列出已注册前端插件
 # 服务端参数：--version / --allow-lan / --admin-token / --fps / --port / --seed / --agents
-#              --script <path> / --script-engine node（热更新脚本）
-#   make tuningtest  热更新脚本运行时回归（解析/回滚/Node 引擎/超时）
+#              --script <path> / --script-engine lua|builtin|node
+#   make tuningtest  热更新脚本运行时回归（解析/回滚/Lua 沙箱/Node 超时）
+# 默认引擎为内嵌 Lua 沙箱（.text 229K，小于游戏本体 532K），无外部依赖
+# --script-engine builtin 为零依赖 JS 子集解析；node 是外部可选（121M）
 # ---------- Termux / Android 适配 ----------
 # Termux 无显示服务，默认构建 HTTP+WebSocket 后端；工具链用 clang++。
 TERMUX := $(shell if [ -n "$$TERMUX_VERSION" ] || uname -o 2>/dev/null | grep -qi android; then echo 1; else echo 0; fi)
@@ -36,9 +38,9 @@ ifeq ($(TERMUX),1)
 endif
 # Termux 若未设 TMPDIR，$PREFIX/tmp 才是可用临时目录；最后兜底 /tmp
 TMPROOT := $(if $(TMPDIR),$(TMPDIR),$(if $(PREFIX),$(PREFIX)/tmp,/tmp))
-COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.4)
+COLONY_VERSION := $(shell cat VERSION 2>/dev/null || echo 0.0.1.alpha.5)
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra
-INCLUDES := -Iinclude
+INCLUDES := -Iinclude -Ithird_party/lua
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf 2>/dev/null)
 SDL_LIBS := $(shell pkg-config --libs sdl2 SDL2_ttf 2>/dev/null)
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 SDL3_ttf 2>/dev/null)
@@ -46,7 +48,7 @@ SDL3_LIBS := $(shell pkg-config --libs sdl3 SDL3_ttf 2>/dev/null)
 
 BUILD := build
 CORE_SRCS := src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp \
-             src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp src/core/Tuning.cpp
+             src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp src/core/Tuning.cpp src/core/LuaTuning.cpp
 SDL_SRCS := frontends/sdl/Art.cpp frontends/sdl/Render.cpp \
             frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp
 CORE_OBJS := $(patsubst src/core/%.cpp,$(BUILD)/core/%.o,$(CORE_SRCS))
@@ -58,6 +60,13 @@ NET_SRCS := frontends/net/NetworkFrontend.cpp frontends/net/server.cpp
 NET_OBJS := $(patsubst frontends/net/%.cpp,$(BUILD)/net/%.o,$(NET_SRCS))
 DEPS := $(CORE_OBJS:.o=.d) $(SDL_OBJS:.o=.d) $(SDL3_OBJS:.o=.d) $(NET_OBJS:.o=.d)
 CORE_LIB := $(BUILD)/libcolony_core.a
+# 内嵌 Lua 5.4.6 核心（C 源码，MIT）：只编 VM + base/math/table 三个安全库
+CC ?= cc
+LUA_DIR := third_party/lua
+LUA_SRCS := $(wildcard $(LUA_DIR)/*.c)
+LUA_OBJS := $(patsubst $(LUA_DIR)/%.c,$(BUILD)/lua/%.o,$(LUA_SRCS))
+LUA_LIB := $(BUILD)/liblua.a
+LUA_CFLAGS := -O2 -std=c99 -Wall -I$(LUA_DIR)
 
 .PHONY: all sdl sdl3 check-sdl3 server e2e wse2e locale2e wstest deltatest tuningtest test dump wasm list webcheck synthcheck bench balance lineage perfbench fpsprobe clean
 
@@ -69,8 +78,14 @@ all: $(BUILD)/colony
 sdl: $(BUILD)/colony
 endif
 
-$(BUILD)/core $(BUILD)/sdl $(BUILD)/sdl3 $(BUILD)/net:
+$(BUILD)/core $(BUILD)/sdl $(BUILD)/sdl3 $(BUILD)/net $(BUILD)/lua:
 	mkdir -p $@
+
+$(BUILD)/lua/%.o: $(LUA_DIR)/%.c | $(BUILD)/lua
+	$(CC) $(LUA_CFLAGS) -c $< -o $@
+
+$(LUA_LIB): $(LUA_OBJS)
+	ar rcs $@ $^
 
 $(BUILD)/net/%.o: frontends/net/%.cpp | $(BUILD)/net
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -c $< -o $@
@@ -91,14 +106,14 @@ $(BUILD)/sdl3/%.o: frontends/sdl3/%.cpp | $(BUILD)/sdl3 check-sdl3
 $(CORE_LIB): $(CORE_OBJS)
 	ar rcs $@ $^
 
-$(BUILD)/colony_server: $(NET_OBJS) $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(NET_OBJS) $(CORE_LIB) -o $@
+$(BUILD)/colony_server: $(NET_OBJS) $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(NET_OBJS) $(CORE_LIB) $(LUA_LIB) -o $@
 
 server: $(BUILD)/colony_server
 
 # 帧差分算法精确回归（无网络）
-$(BUILD)/delta_protocol_test: tests/delta_protocol.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/delta_protocol_test: tests/delta_protocol.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 deltatest: $(BUILD)/delta_protocol_test
 	./$(BUILD)/delta_protocol_test
@@ -142,32 +157,32 @@ wse2e: server
 	sleep 1; \
 	node tools/ws-e2e.mjs http://127.0.0.1:18091
 
-$(BUILD)/colony: $(SDL_OBJS) $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(SDL_OBJS) $(CORE_LIB) -o $@ $(SDL_LIBS)
+$(BUILD)/colony: $(SDL_OBJS) $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(SDL_OBJS) $(CORE_LIB) $(LUA_LIB) -o $@ $(SDL_LIBS)
 
 sdl3: $(BUILD)/colony_sdl3
 
-$(BUILD)/colony_sdl3: $(SDL3_OBJS) $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(SDL3_OBJS) $(CORE_LIB) -o $@ $(SDL3_LIBS)
+$(BUILD)/colony_sdl3: $(SDL3_OBJS) $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(SDL3_OBJS) $(CORE_LIB) $(LUA_LIB) -o $@ $(SDL3_LIBS)
 
 # 热更新脚本运行时回归（无 SDL / 无 socket，可选 Node 引擎）
-$(BUILD)/tuning_test: tests/tuning_test.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/tuning_test: tests/tuning_test.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 tuningtest: $(BUILD)/tuning_test
 	./$(BUILD)/tuning_test
 
 # 逻辑 + 帧协议 + 插件注册表回归（不依赖 SDL）
-$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc tests/plan_tests.inc tests/test_paths.hpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/colony_tests: tests/Tests.cpp tests/plugin_tests.inc tests/carrying_birth_tests.inc tests/plan_tests.inc tests/test_paths.hpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 test: $(BUILD)/colony_tests $(BUILD)/tuning_test
 	./$(BUILD)/colony_tests
 	./$(BUILD)/tuning_test
 
 # 帧快照导出：离线回放 / 渲染回归夹具
-$(BUILD)/colony_dump: tools/dump_frame.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/colony_dump: tools/dump_frame.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 dump: $(BUILD)/colony_dump
 	./$(BUILD)/colony_dump
@@ -196,11 +211,11 @@ fpsprobe: server
 	node tools/fps-probe.mjs http://127.0.0.1:18099 100 2000
 
 # 无 SDL2 开发库时，用头文件桩校验原生前端的编译与链接
-synthcheck: $(CORE_LIB)
+synthcheck: $(CORE_LIB) $(LUA_LIB)
 	@for f in frontends/sdl/Art.cpp frontends/sdl/Render.cpp frontends/sdl/SDLFrontend.cpp frontends/sdl/main.cpp; do \
 	  $(CXX) $(CXXFLAGS) $(INCLUDES) -Itools/sdl-stub -fsyntax-only $$f || exit 1; \
 	done
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -Itools/sdl-stub $(SDL_SRCS) $(CORE_LIB) -o $(BUILD)/colony_stub
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -Itools/sdl-stub $(SDL_SRCS) $(CORE_LIB) $(LUA_LIB) -o $(BUILD)/colony_stub
 	@echo "原生前端：4 个源文件语法 + 完整链接校验通过（stub 不可运行）"
 
 # [备选路线] 整体编译到 WASM：核心 + frontends/sdl 全部一起编，
@@ -218,22 +233,22 @@ wasm:
 	  -o $(WASM_OUT)/colony.html
 
 # 核心模拟 / 出帧 / 差分 的微基准与确定性指纹
-$(BUILD)/colony_bench: tools/bench.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/colony_bench: tools/bench.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 bench: $(BUILD)/colony_bench
 	./$(BUILD)/colony_bench $(BENCH_ARGS)
 
 # 用法：make balance BALANCE_ARGS="2026 800 9000 1500"
-$(BUILD)/colony_balance_probe: tools/balance_probe.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/colony_balance_probe: tools/balance_probe.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 balance: $(BUILD)/colony_balance_probe
 	./$(BUILD)/colony_balance_probe $(BALANCE_ARGS)
 
 # 用法：make lineage LINEAGE_ARGS="2026 800 60000 5000"
-$(BUILD)/colony_lineage_probe: tools/lineage_probe.cpp $(CORE_LIB)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) -o $@
+$(BUILD)/colony_lineage_probe: tools/lineage_probe.cpp $(CORE_LIB) $(LUA_LIB)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(CORE_LIB) $(LUA_LIB) -o $@
 
 lineage: $(BUILD)/colony_lineage_probe
 	./$(BUILD)/colony_lineage_probe $(LINEAGE_ARGS)

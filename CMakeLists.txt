@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(colony_sim VERSION 0.0.1 LANGUAGES CXX)
-set(COLONY_VERSION_LABEL "0.0.1.alpha.4")
+project(colony_sim VERSION 0.0.1 LANGUAGES C CXX)
+set(COLONY_VERSION_LABEL "0.0.1.alpha.5")
+set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -18,11 +19,19 @@ option(COLONY_BUILD_TESTS "构建逻辑/协议回归测试" ON)
 option(COLONY_BUILD_DUMP "构建帧快照导出工具" ON)
 option(COLONY_BUILD_SERVER "构建 HTTP 后端（前后端结构）" ON)
 
+# ---------- 内嵌 Lua 5.4.6 核心（MIT，进程内沙箱） ----------
+file(GLOB COLONY_LUA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/*.c)
+add_library(colony_lua STATIC ${COLONY_LUA_SRCS})
+target_include_directories(colony_lua PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua)
+set_target_properties(colony_lua PROPERTIES C_STANDARD 99)
+
 # ---------- 核心静态库：完全不依赖 SDL / 浏览器 ----------
 add_library(colony_core STATIC
   src/core/World.cpp src/core/Sim.cpp src/core/Names.cpp src/core/Frame.cpp src/core/FrameDelta.cpp
-  src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp src/core/Tuning.cpp)
-target_include_directories(colony_core PUBLIC include)
+  src/core/Frontend.cpp src/core/App.cpp src/core/Session.cpp src/core/capi.cpp
+  src/core/Tuning.cpp src/core/LuaTuning.cpp)
+target_include_directories(colony_core PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua)
+target_link_libraries(colony_core PUBLIC colony_lua)
 
 # ---------- 原生 SDL2 前端 ----------
 if(COLONY_BUILD_SDL)

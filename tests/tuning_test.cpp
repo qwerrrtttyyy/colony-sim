@@ -3,6 +3,7 @@
 // 覆盖：白名单解析、范围与语法拒绝、失败回滚语义、Node 引擎与超时保护。
 // ============================================================
 #include <col/Tuning.hpp>
+#include <col/LuaTuning.hpp>
 #include <cstdio>
 #include <string>
 
@@ -94,6 +95,44 @@ int main() {
         CHECK("写超范围输出脚本", writeFile(bad, "console.log('{\"logCapacity\":99999999}');"));
         CHECK("Node 坏输出被拒且不改参数", !runNodeTuning(bad, p, err, 1500)
               && p.json() == before && err == "out of range: logCapacity");
+    }
+    // 6) Lua 进程内沙箱：真实执行、越权阻断、指令上限、回滚
+    {
+        TuningParams p; std::string err;
+        CHECK("默认 Lua 脚本载入", runLuaTuning("scripts/tuning.lua", p, err));
+        CHECK("默认 Lua 参数等于内置默认", p.aiEvalInterval == 0.45f
+              && p.pathBudgetPerTick == 6000 && p.wsOutQueueLimit == 524288);
+        const std::string path = tmpPath("tuning_lua_run.lua");
+        CHECK("写 Lua 计算脚本", writeFile(path,
+            "local n = 32\ntuning = {\n  aiEvalInterval = 0.30 + n * 0.009375,\n"
+            "  pathBudgetPerTick = math.floor(6000 * 1.2),\n  logCapacity = 12 + n % 5,\n}\n"));
+        CHECK("Lua 真实执行并动态算参", runLuaTuning(path, p, err)
+              && p.aiEvalInterval == 0.60f && p.pathBudgetPerTick == 7200 && p.logCapacity == 14);
+        const std::string before = p.json();
+        const std::string sandbox = tmpPath("tuning_lua_sandbox.lua");
+        CHECK("写越权断言脚本", writeFile(sandbox,
+            "assert(os == nil and io == nil and require == nil and load == nil and dofile == nil)\n"
+            "assert(package == nil and debug == nil and print == nil)\n"
+            "tuning = { aiEvalInterval = 0.7 }\n"));
+        CHECK("沙箱无 IO/OS/加载能力", runLuaTuning(sandbox, p, err) && p.aiEvalInterval == 0.7f);
+        const std::string hang = tmpPath("tuning_lua_hang.lua");
+        CHECK("写死循环脚本", writeFile(hang, "while true do end\n"));
+        const std::string beforeHang = p.json();
+        CHECK("指令上限中断死循环且不改参数", !runLuaTuning(hang, p, err)
+              && p.json() == beforeHang && err == "instruction limit exceeded");
+        const std::string bad = tmpPath("tuning_lua_bad.lua");
+        CHECK("写超范围脚本", writeFile(bad, "tuning = { pathBudgetPerTick = 99999999 }\n"));
+        CHECK("Lua 坏参数走统一校验并回滚", !runLuaTuning(bad, p, err)
+              && p.json() == beforeHang && err == "out of range: pathBudgetPerTick");
+        const std::string noTable = tmpPath("tuning_lua_notable.lua");
+        CHECK("写无 tuning 脚本", writeFile(noTable, "local x = 1 + 1\n"));
+        CHECK("缺 tuning 表被拒", !runLuaTuning(noTable, p, err) && p.json() == beforeHang);
+        const std::string huge = tmpPath("tuning_lua_huge.lua");
+        CHECK("写超大脚本", writeFile(huge, std::string(MAX_SCRIPT_BYTES + 1, ' ')));
+        CHECK("Lua 脚本过大被拒", !runLuaTuning(huge, p, err) && p.json() == beforeHang);
+        const std::string syntax = tmpPath("tuning_lua_syntax.lua");
+        CHECK("写语法错误脚本", writeFile(syntax, "this is not lua !!"));
+        CHECK("Lua 语法错误被拒且不改参数", !runLuaTuning(syntax, p, err) && p.json() == beforeHang);
     }
     std::printf("\n%s（失败 %d 项）\n", g_fail ? "存在失败" : "全部通过", g_fail);
     return g_fail ? 1 : 0;

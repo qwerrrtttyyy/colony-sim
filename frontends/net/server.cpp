@@ -22,6 +22,7 @@
 #include <col/capi.h>
 #include <col/Version.hpp>
 #include <col/Tuning.hpp>
+#include <col/LuaTuning.hpp>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -249,11 +250,11 @@ class Server {
 public:
     bool start(int port, const AppOptions& opt, const std::string& webRoot,
                const std::string& adminToken, int fps = 30, bool allowLan = false,
-               const std::string& scriptPath = "scripts/tuning.js", bool nodeEngine = false) {
+               const std::string& scriptPath = "scripts/tuning.lua", int engineMode = 0) {
         webRoot_ = webRoot;
         adminToken_ = adminToken;
         scriptPath_ = scriptPath;
-        nodeEngine_ = nodeEngine;
+        engineMode_ = engineMode;
         // 上限 120Hz：移动端 100fps 目标需要推帧节奏跟得上渲染节拍
         // （100Hz→10ms / 120Hz→8ms，poll 5ms 超时足以保证时钟精度）
         const int clamped = std::clamp(fps, 1, 120);
@@ -389,7 +390,8 @@ private:
     uint64_t wsRejected_ = 0;       // 被协议校验拒绝的 WS 连接数（可观测性）
     // ---------- 热更新脚本运行时 ----------
     std::string scriptPath_, lastScriptError_;
-    bool nodeEngine_ = false;
+    // 0=lua（默认，内嵌沙箱） 1=builtin（零依赖 JS 子集解析） 2=node（外部可选，121M）
+    int engineMode_ = 0;
     uint64_t scriptStamp_ = 0, lastScriptCheck_ = 0, failedStamp_ = 0;
     uint64_t hotReloads_ = 0, hotReloadFails_ = 0, tuningVersion_ = 0;
     uint64_t lastReloadMs_ = 0;
@@ -405,9 +407,9 @@ private:
     bool reloadScript() {
         TuningParams cand;
         std::string err;
-        const bool ok = nodeEngine_
-            ? runNodeTuning(scriptPath_, cand, err)
-            : loadTuningFile(scriptPath_, cand, err);
+        const bool ok = engineMode_ == 0 ? runLuaTuning(scriptPath_, cand, err)
+                      : engineMode_ == 1 ? loadTuningFile(scriptPath_, cand, err)
+                                         : runNodeTuning(scriptPath_, cand, err);
         if (!ok) {
             ++hotReloadFails_; lastScriptError_ = err;
             // 同一版本脚本只自动重试一次：挂死脚本/坏脚本不会每个检查周期
@@ -421,7 +423,8 @@ private:
         return true;
     }
     [[nodiscard]] std::string hotReloadJson() const {
-        std::string o = "{\"engine\":" + jesc(nodeEngine_ ? "node" : "builtin")
+        static const char* ENGINES[] = {"lua", "builtin", "node"};
+        std::string o = "{\"engine\":" + jesc(ENGINES[engineMode_])
             + ",\"path\":" + jesc(scriptPath_)
             + ",\"version\":" + std::to_string(tuningVersion_)
             + ",\"reloads\":" + std::to_string(hotReloads_)
@@ -1370,8 +1373,8 @@ int main(int argc, char** argv) {
     bool allowLan = false;
     AppOptions opt;
     std::string webRoot = "frontends/web", adminToken;
-    std::string scriptPath = "scripts/tuning.js";
-    bool nodeEngine = false;
+    std::string scriptPath = "scripts/tuning.lua";
+    int engineMode = 0;   // 默认内嵌 Lua 沙箱
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (!std::strcmp(argv[i], "--port")) port = std::atoi(next());
@@ -1384,8 +1387,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--fps")) fps = std::atoi(next());
         else if (!std::strcmp(argv[i], "--allow-lan")) allowLan = true;
         else if (!std::strcmp(argv[i], "--script")) scriptPath = next();
-        else if (!std::strcmp(argv[i], "--script-engine"))
-            nodeEngine = !std::strcmp(next(), "node");
+        else if (!std::strcmp(argv[i], "--script-engine")) {
+            const std::string e = next();
+            if (e == "lua") engineMode = 0;
+            else if (e == "builtin") engineMode = 1;
+            else if (e == "node") engineMode = 2;
+            else { std::fprintf(stderr, "unknown --script-engine: %s\n", e.c_str()); return 1; }
+        }
         else if (!std::strcmp(argv[i], "--version")) {
             std::printf("colony_server %s (协议 colony/2)\n", COLONY_VERSION); return 0;
         }
@@ -1397,7 +1405,7 @@ int main(int argc, char** argv) {
     // 单线程服务端不能被单个连接的关闭牵连；写路径统一按 EPIPE 处理。
     std::signal(SIGPIPE, SIG_IGN);
     Server s;
-    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan, scriptPath, nodeEngine)) return 1;
+    if (!s.start(port, opt, webRoot, adminToken, fps, allowLan, scriptPath, engineMode)) return 1;
     s.run();
     s.stop();
     return 0;
