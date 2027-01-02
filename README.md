@@ -560,7 +560,7 @@ Canvas 渲染 **−16.5%**。三组确定性指纹与优化前逐位一致，帧
 - **清单**：`abi` / `active` / `script` / `enabled` / `checkMs`；ABI 不匹配拒绝整份清单，未知或禁用 active 明确拒绝；每个加载器有独立 `defaultScript`，按名重载不会串用他人脚本。
 - **兼容**：`--script` / `--script-engine` 保留为覆盖，新增 `--manifest`；`/api/hotreload` 口径不变，字段只做加法。
 
-新增 `make loadertest` 48 项回归（含第三方加载器接入示例）；全套 826 项 PASS / 0 FAIL。设计与接入规范见 `Plugin-Loader-底座设计.md`，发布说明见 `发布说明-v0.0.1.alpha.7.md`。
+新增 `make loadertest` 48 项回归（含第三方加载器接入示例）；全套 826 项 PASS / 0 FAIL。设计与接入规范见 `Plugin-Loader-底座设计.md`，发布说明见 `发布说明-v0.0.1.alpha.6.md`。
 
 ---
 
